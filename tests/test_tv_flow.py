@@ -470,7 +470,10 @@ def test_camera_capture_uses_full_resolution_without_changing_detector_input(
 
     win, _ = window
     shared = win.shared
-    camera = CameraThread(Settings(mirror=False), shared)
+    shared.set_setup_preview(not requested)
+    camera = CameraThread(Settings(mirror=False, developer_mode=not requested), shared)
+    preview = []
+    camera.frame_ready.connect(lambda image, tracks: preview.append((image, tracks)))
     camera.set_multi(True)
     if requested:
         shared.request_player_views((9,))
@@ -508,6 +511,13 @@ def test_camera_capture_uses_full_resolution_without_changing_detector_input(
     assert set(shared.snapshot_multi()[0]) == {9}
     images = shared.snapshot_player_views()
     assert bool(images) is requested
+    frame, preview_tracks = preview[0]
+    if not requested:
+        assert set(preview_tracks) == {9}
+        # Uniform at detection resolution. No box, skeleton or text was baked in.
+        clean = QImage(frame.size(), QImage.Format_RGB888)
+        clean.fill(QColor(140, 140, 140))
+        assert frame == clean
     if requested:
         image = images[9]
         x, _, width, height = player_crop_rect((400, 100, 160, 400), 1280, 720, PLAYER_VIEW_ASPECT)
@@ -584,3 +594,110 @@ def test_replay_replaces_players_cards_and_score_state(window):
     assert game.findChild(QWidget, "playerCard4") is None
     assert all(card.score_label.text() == "0" for card in game.cards.values())
     assert win.shared.player_view_request()[1] == (61, 62)
+
+
+def test_back_on_main_menu_keeps_window_open(window):
+    win, _ = window
+    key(Qt.Key_Backspace)
+    win.navigation.dispatch("back")
+    assert win.isVisible() and win.stack.currentWidget() is win.menu_view
+    win.menu_view.quit_btn.setFocus()
+    key(Qt.Key_Return)
+    assert not win.isVisible()
+
+
+@pytest.mark.parametrize("route", ["back", "quit", "finish", "watch-end", "missing"])
+def test_song_list_restores_selection_and_scroll(window, route):
+    win, original = window
+    root = original.path.parent
+    for i in range(15):
+        selected = root / f"extra-{i:02}"
+        selected.mkdir()
+        save_song(Song(f"Extra song {i}", "Example artist", 30, 12), selected / "song.json")
+    win.resize(1280, 720)
+    win._go_songs()
+    songs = win.song_view
+    listing = songs.list_widget
+    if route == "missing":
+        songs.search_edit.setText("Extra song 12")
+    else:
+        listing.setCurrentRow(12)
+    selected_path = songs._current_song().path
+    selected_title = songs._current_song().title
+    songs.play_btn.click()
+    if route in ("back", "missing"):
+        if route == "missing":
+            (selected_path / "song.json").unlink()
+        key(Qt.Key_Backspace)
+    else:
+        if route == "watch-end":
+            win._on_player_count(1)
+            win.join_view.just_watch_btn.click()
+        else:
+            win.player_manager.claim(1)
+            win._start_game()
+        if route == "quit":
+            win.game_view.toggle_pause()
+            win.game_view.quit_song_button.click()
+        else:
+            win.game_view.player.mediaStatusChanged.emit(QMediaPlayer.EndOfMedia)
+            if route == "finish":
+                win.result_view.menu_btn.click()
+                win.menu_view.play.click()
+    QApplication.processEvents()
+    assert win.stack.currentWidget() is songs
+    if route == "missing":
+        assert listing.currentRow() == 0
+        assert songs.search_edit.text() == ""
+    else:
+        assert songs._current_song().path == selected_path
+        assert selected_title in songs.info.text()
+        assert listing.viewport().rect().contains(listing.visualItemRect(listing.currentItem()))
+
+
+@pytest.mark.parametrize("size", [(1280, 720), (1920, 1080)])
+def test_setup_previews_draw_tracks_in_guest_and_player_colors(window, size):
+    from apps.desktop.ui.camera_preview import GUEST_COLORS
+    from apps.desktop.ui.stage_widgets import PLAYER_COLORS
+
+    win, song = window
+    win.resize(*size)
+    win._go_player_count(song)
+    win._on_player_count(2)
+    tracks = {}
+    for tid, x in ((20, 20), (10, 100)):
+        raw = Pose.from_dict({"left_shoulder": [(x + 10) / 160, 0.4, 0, 1],
+                              "right_shoulder": [(x + 30) / 160, 0.4, 0, 1]})
+        tracks[tid] = TrackedPerson(tid, (x, 12, 40, 60), raw, raw, raw)
+    frame = QImage(160, 90, QImage.Format_RGB32)
+    frame.fill(QColor("black"))
+
+    def colors_at(preview, *samples):
+        QApplication.processEvents()
+        image = preview.grab().toImage()
+        width, height = frame.size().scaled(image.size(), Qt.KeepAspectRatio).toTuple()
+        x0, y0 = (image.width() - width) // 2, (image.height() - height) // 2
+        return [{image.pixelColor(x, y).name() for x in range(x0 + round(cx * width) - 6,
+                                                              x0 + round(cx * width) + 6)
+                 for y in range(y0 + round(cy * height) - 6, y0 + round(cy * height) + 6)}
+                for cx, cy in samples]
+
+    win._on_frame(frame, tracks)
+    left, right = (20 / 160, 0.5), (100 / 160, 0.5)
+    left_colors, right_colors, _ = colors_at(win.join_view.camera_label, left, right, (0.75, 0.4))
+    assert GUEST_COLORS[1] in left_colors and GUEST_COLORS[0] in right_colors
+
+    # Join in the reverse order from the tracks' IDs.
+    win.player_manager.claim(20)
+    win.player_manager.claim(10)
+    win._on_frame(frame, tracks)
+    left_colors, right_colors, skeleton = colors_at(
+        win.join_view.camera_label, left, right, (0.75, 0.4)
+    )
+    assert PLAYER_COLORS[0] in left_colors and PLAYER_COLORS[1] in right_colors
+    assert PLAYER_COLORS[1] in skeleton
+    win._start_calibration_direct()
+    win._on_frame(frame, tracks)
+    left_colors, right_colors = colors_at(win.calibration_view.camera_label, left, right)
+    assert PLAYER_COLORS[0] in left_colors and PLAYER_COLORS[1] in right_colors
+    assert frame.pixelColor(20, 45) == QColor("black")

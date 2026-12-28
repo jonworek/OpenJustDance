@@ -43,6 +43,7 @@ from apps.desktop.i18n import count_labels as _count_labels
 from apps.desktop.i18n import normalize_lang, tr
 from apps.desktop.settings import Settings
 from apps.desktop.threads import CameraThread, SharedState
+from apps.desktop.ui.camera_preview import CameraPreview
 from apps.desktop.ui.game_view import GameView, format_time
 from apps.desktop.ui.result_view import ResultView
 from apps.desktop.ui.icons import set_button_icon
@@ -324,14 +325,17 @@ class SongSelectView(QWidget):
             return str(text or "").lower()
 
     def refresh(self) -> None:
+        previous = self._current_song()
         self.songs = find_songs(self.settings.resolve_songs_dir())
         self._covers.clear()
-        self._rebuild_list()
+        if previous is not None and not any(song.path == previous.path for song in self.songs):
+            self.search_edit.clear()
+        self._rebuild_list(previous.path if previous is not None else None)
 
     def _on_search(self, _text: str = "") -> None:
         self._rebuild_list()
 
-    def _rebuild_list(self) -> None:
+    def _rebuild_list(self, preferred_path=None) -> None:
         """Rebuilds the list applying the search filter.
 
         Items store the Song in Qt.UserRole: selection/play/edit
@@ -377,7 +381,7 @@ class SongSelectView(QWidget):
         if query:
             count_txt += self._t("songs.count_filter", query=self.search_edit.text().strip())
         self.count_label.setText(count_txt)
-        if shown:
+        if shown and not self._select_song_by_path(preferred_path):
             self.list_widget.setCurrentRow(0)
         # _on_select keeps info/buttons consistent in all cases
         self._on_select(self.list_widget.currentRow())
@@ -456,7 +460,7 @@ class SongSelectView(QWidget):
                 s = None
             if s is not None and str(getattr(s, "path", "")) == want:
                 self.list_widget.setCurrentRow(i)
-                return
+                return True
 
     def _edit_song(self) -> None:
         from PySide6.QtWidgets import QDialog, QDialogButtonBox
@@ -833,7 +837,7 @@ class CalibrationView(QWidget):
         self.title_label = QLabel(tr("en", "calib.title"))
         self.title_label.setObjectName("title")
         self._developer_mode = False
-        self.camera_label = StageImage(placeholder="video")
+        self.camera_label = CameraPreview()
         self.camera_label.setMinimumSize(320, 220)
         self.camera_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.camera_warning = QLabel(objectName="warn")
@@ -1671,6 +1675,7 @@ class MainWindow(QMainWindow):
 
     def _screen_changed(self, index):
         current = self.stack.widget(index)
+        self.shared.set_setup_preview(current in (self.join_view, self.calibration_view))
         if current is not self.calibration_view:
             self.calibration_view.stop()
         if current is not self.join_view:
@@ -1694,7 +1699,7 @@ class MainWindow(QMainWindow):
         elif current is self.result_view and self.result_view.pages.currentWidget() is self.result_view.moves_page:
             self.result_view.close_moves()
         elif current is self.menu_view:
-            self.close()
+            return
         else:
             actions = {
                 self.song_view: self._go_menu,
@@ -1759,6 +1764,9 @@ class MainWindow(QMainWindow):
             pass
         self.song_view.refresh()
         self.stack.setCurrentWidget(self.song_view)
+        selected = self.song_view.list_widget.currentItem()
+        if selected is not None:
+            self.song_view.list_widget.scrollToItem(selected)
 
     def _go_settings(self) -> None:
         try:
@@ -2043,12 +2051,13 @@ class MainWindow(QMainWindow):
         if saved is not None and self.camera_thread is not None:
             self._apply_saved_multi_config(self.camera_thread, saved)
 
-    def _on_frame(self, qimg) -> None:
+    def _on_frame(self, qimg, tracks) -> None:
         current = self.stack.currentWidget()
-        if current is self.calibration_view:
-            self.calibration_view.update_frame(qimg)
-        elif current is self.join_view:
-            self.join_view.update_frame(qimg)
+        if current in (self.calibration_view, self.join_view):
+            if tracks is None:
+                return
+            current.camera_label.set_tracks(tracks, self.player_manager.players)
+            current.update_frame(qimg)
         elif current is self.game_view:
             self.game_view.update_frame(qimg)
         elif current is self.player_count_view:

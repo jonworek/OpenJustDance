@@ -76,11 +76,15 @@ class StageImage(QWidget):
             target = QRect(0, 0, size.width(), size.height())
             target.moveCenter(self.rect().center())
             painter.drawImage(target, self._image)
+            self._paint_overlay(painter, target)
         elif not self._placeholder.isNull():
             side = round(min(self.width(), self.height()) * 0.22)
             target = QRect(0, 0, side, side)
             target.moveCenter(self.rect().center())
             painter.drawImage(target, self._placeholder)
+
+    def _paint_overlay(self, painter, target):
+        pass
 
 
 class PlayerCard(QFrame):

@@ -19,9 +19,9 @@ from PySide6.QtWidgets import (
 )
 
 from apps.desktop.i18n import normalize_lang, tr
+from apps.desktop.ui.camera_preview import CameraPreview
 from apps.desktop.ui.icons import set_button_icon
 from apps.desktop.ui.theme import COLORS
-from apps.desktop.ui.stage_widgets import StageImage
 from engine.pose_engine.detector import t_pose_score
 
 
@@ -53,7 +53,7 @@ class JoinView(QWidget):
         self.hint.setObjectName("hint")
 
         self._developer_mode = False
-        self.camera_label = StageImage(placeholder="video")
+        self.camera_label = CameraPreview()
         self.camera_label.setMinimumSize(320, 220)
         self.camera_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.status_label = QLabel(objectName="mono")

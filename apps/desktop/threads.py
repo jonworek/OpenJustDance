@@ -118,6 +118,7 @@ class SharedState:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._setup_preview = threading.Event()
         self.pose = None  # Normalized pose of track 0 (compat)
         self.raw_pose = None  # Raw pose of track 0
         self.timestamp = 0.0
@@ -129,6 +130,15 @@ class SharedState:
         self._bboxes: dict[int, tuple[int, int, int, int]] = {}
         self.frame_size: tuple[int, int] | None = None  # (w, h) of the processed frame
         self.reference_aspect: float | None = None  # Reference video W/H (set by GameView)
+
+    def set_setup_preview(self, enabled):
+        if enabled:
+            self._setup_preview.set()
+        else:
+            self._setup_preview.clear()
+
+    def showing_setup_preview(self):
+        return self._setup_preview.is_set()
 
     def request_player_views(self, track_ids) -> None:
         with self._lock:
@@ -228,7 +238,7 @@ class SharedState:
 class CameraThread(QThread):
     """Capture loop: camera -> detection -> overlay -> QImage + multi poses."""
 
-    frame_ready = Signal(QImage)
+    frame_ready = Signal(QImage, object)
     stats_ready = Signal(float, float, str)  # fps, brillo, backend
     failed = Signal(str)
     device_warning = Signal(str)  # cuda->cpu fallback or other non-fatal warning
@@ -419,13 +429,15 @@ class CameraThread(QThread):
                     frame = cv2.flip(frame, 1)
 
                 view_request = self.shared.player_view_request()
+                setup_preview = self.shared.showing_setup_preview()
+                draw_debug = self.settings.developer_mode and not setup_preview
                 captured = frame
                 crop_boxes = {}
                 h, w = frame.shape[:2]
                 if w > self.WORK_WIDTH:
                     scale = self.WORK_WIDTH / w
                     frame = cv2.resize(frame, (self.WORK_WIDTH, int(h * scale)))
-                elif view_request[1] and self.settings.developer_mode:
+                elif view_request[1] and draw_debug:
                     # Developer mode can annotate its preview.
                     frame = frame.copy()
                 work_h, work_w = frame.shape[:2]
@@ -502,7 +514,7 @@ class CameraThread(QThread):
                         if not raw.is_empty():
                             if view_request[1]:
                                 crop_boxes[1] = self._pose_crop_box(raw, work_w, work_h)
-                            if self.settings.developer_mode:
+                            if draw_debug:
                                 draw_pose(frame, raw)
                             normalized = normalizer.normalize(to_compare_space(raw, _k))
                             smoothed = smoother.smooth(normalized) if not normalized.is_empty() else normalized
@@ -513,10 +525,6 @@ class CameraThread(QThread):
                         else:
                             self.shared.update(None, None, time.perf_counter(), brightness)
                             self.shared.update_multi({}, time.perf_counter(), brightness)
-                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                        h_r, w_r, _ = rgb.shape
-                        qimg = QImage(rgb.data, w_r, h_r, w_r * 3, QImage.Format_RGB888).copy()
-                        self.frame_ready.emit(qimg)
                     else:
                         # YOLO11n-pose + TrackRegistry, stable IDs.
                         # 1 player -> max 1 person (largest); N -> N.
@@ -559,7 +567,7 @@ class CameraThread(QThread):
                             x0, y0, wb, hb = bbox
                             color_idx = (tid - 1) % len(PLAYER_COLORS)
                             crop_boxes[tid] = bbox
-                            if self.settings.developer_mode:
+                            if draw_debug:
                                 cv2.rectangle(frame, (x0, y0), (x0 + wb, y0 + hb), PLAYER_COLORS[color_idx], 2)
                                 cv2.putText(frame, f"ID {tid}", (x0, max(0, y0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, PLAYER_COLORS[color_idx], 2)
                             norm = multi_norms.get(tid)
@@ -575,7 +583,7 @@ class CameraThread(QThread):
                             tp = TrackedPerson(track_id=tid, bbox=(x0, y0, wb, hb), pose=raw, raw=raw, norm_pose=smoothed)
                             tp.timestamp = time.perf_counter()
                             tracks[tid] = tp
-                            if self.settings.developer_mode:
+                            if draw_debug:
                                 Hh, Ww = frame.shape[:2]
                                 for name, joint in raw.joints.items():
                                     if joint.visibility < 0.3:
@@ -600,10 +608,6 @@ class CameraThread(QThread):
                             first = sorted(tracks.items(), key=lambda kv: kv[0])[0][1]
                             self.shared.update(first.norm_pose, first.raw, time.perf_counter(), brightness)
                         self.shared.update_multi(tracks, time.perf_counter(), brightness)
-                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                        h_r, w_r, _ = rgb.shape
-                        qimg = QImage(rgb.data, w_r, h_r, w_r * 3, QImage.Format_RGB888).copy()
-                        self.frame_ready.emit(qimg)
                         try:
                             self.tracks_ready.emit(dict(tracks))
                         except Exception:
@@ -612,12 +616,8 @@ class CameraThread(QThread):
                     raw = self._backend.detect(frame)
                     if view_request[1] and not raw.is_empty():
                         crop_boxes[1] = self._pose_crop_box(raw, work_w, work_h)
-                    if self.settings.developer_mode:
+                    if draw_debug:
                         draw_pose(frame, raw)
-                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    h, w, _ = rgb.shape
-                    qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
-                    self.frame_ready.emit(qimg)
                     normalized = normalizer.normalize(to_compare_space(raw, _k))
                     smoothed = smoother.smooth(normalized)
                     self.shared.update(smoothed, raw, time.perf_counter(), brightness)
@@ -628,6 +628,10 @@ class CameraThread(QThread):
                     else:
                         self.shared.update_multi({}, time.perf_counter(), brightness)
 
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                qimg = QImage(rgb.data, work_w, work_h, work_w * 3, QImage.Format_RGB888).copy()
+                preview_tracks = self.shared.snapshot_multi()[0] if setup_preview else None
+                self.frame_ready.emit(qimg, preview_tracks)
                 if view_request[1]:
                     self._publish_crops(captured, (work_w, work_h), crop_boxes,
                                         view_request, time.monotonic())
