@@ -1,5 +1,6 @@
 """Geometry and timing contracts for the player camera view."""
 
+import random
 import sys
 
 import pytest
@@ -90,3 +91,16 @@ from apps.desktop.gamepad import PadActions
 assert not any(name.startswith(('PySide6', 'pygame')) for name in sys.modules)
 """
     run([sys.executable, "-c", code], check=True)
+
+@pytest.mark.parametrize("width,height", [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)])
+def test_combined_position_and_size_jitter_stays_still(width, height):
+    rng = random.Random(10)
+    base = (500 * width / 1280, 150 * height / 720,
+            240 * width / 1280, 420 * height / 720)
+    limits = (width * 0.01, height * 0.01) * 2
+    follower = CropFollower(4 / 5)
+    views = []
+    for tick in range(300):
+        box = tuple(value + rng.uniform(-limit, limit) for value, limit in zip(base, limits))
+        views.append(follower.update(box, width, height, tick / 15))
+    assert len(set(views[-75:])) == 1

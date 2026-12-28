@@ -68,35 +68,47 @@ class CropFollower:
         self._size = None
         self._view = None
         self._target = None
+        self._box = None
         self._last_seen = None
         self._last_update = None
 
     def update(self, box_or_None, frame_w, frame_h, now):
         dimensions = frame_w, frame_h
-        target = player_crop_rect(box_or_None, *dimensions, self.aspect)
-        x, y, w, h = target
-        goal = x + w / 2, y + h / 2, h
         if dimensions != self._size:
             self._size = dimensions
-            self._view = goal
-            self._target = goal
+            self._box = None
             self._last_seen = None
             self._last_update = now
+            self._view = None
 
         previous = self._last_update
         self._last_update = now
         if box_or_None is not None:
             self._last_seen = now
-            deadband = (frame_w * 0.012 + 1, frame_h * 0.012 + 1, frame_h * 0.025 + 1)
-            if any(abs(new - old) > quiet for old, new, quiet in zip(self._target, goal, deadband)):
-                self._target = goal
+            # Anchor the detector's four measurements before computing a crop.
+            # Two readings can span twice the jitter around the true box.
+            limits = (frame_w * 0.02, frame_h * 0.02) * 2
+            if self._box is None or any(
+                abs(new - old) > limit
+                for new, old, limit in zip(box_or_None, self._box, limits)
+            ):
+                self._box = tuple(box_or_None)
+                self._target = self._goal(self._box, dimensions)
         else:
             if self._last_seen is not None:
                 previous = max(previous, self._last_seen + 1)
-            self._target = goal
+            if self._box is not None or self._view is None:
+                self._box = None
+                self._target = self._goal(None, dimensions)
+        if self._view is None:
+            self._view = self._target
         elapsed = max(0, now - previous)
         weight = 1 - exp(-elapsed / 0.12)
         self._view = tuple(old + (new - old) * weight for old, new in zip(self._view, self._target))
         cx, cy, height = self._view
         w, h = _size(round(height), frame_w, frame_h, self.aspect)
         return _place(cx, cy, w, h, frame_w, frame_h)
+
+    def _goal(self, box, dimensions):
+        x, y, w, h = player_crop_rect(box, *dimensions, self.aspect)
+        return x + w / 2, y + h / 2, h

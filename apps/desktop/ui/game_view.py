@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,6 +24,7 @@ from apps.desktop.controller import GameController
 from apps.desktop.i18n import normalize_lang, tr
 from apps.desktop.settings import Settings
 from apps.desktop.threads import SharedState
+from apps.desktop.ui.playback import SongPlayback
 from apps.desktop.ui.stage_widgets import (
     FittedLabel,
     PlayerCard,
@@ -57,8 +58,7 @@ class GameView(QWidget):
         self._lang = "en"
         self.synchronizer = None
         self.player = None
-        self.audio_output = None
-        self.video_sink = None
+        self.media = None
         self.timer = QTimer(self)
         self.timer.setInterval(50)
         self.timer.timeout.connect(self._tick)
@@ -68,7 +68,6 @@ class GameView(QWidget):
         # --- robustness for long/heavy videos (e.g. 4K 235s): never block the UI ---
         self._tick_busy = False  # reentrancy guard: ticks never pile up
         self._finished = True  # idempotent _finish (error + EndOfMedia)
-        self._last_video_wall = 0.0  # last painted video frame (throttle)
         self._last_cam_wall = 0.0  # last painted camera frame (throttle)
         self._min_frame_interval = 0.066  # ~15 fps of painting is enough in game
         self._last_rec_t = -1.0  # last (decimated) recording
@@ -231,7 +230,6 @@ class GameView(QWidget):
         self.recording = []
         self._tick_busy = False
         self._finished = False
-        self._last_video_wall = 0.0
         self._last_cam_wall = 0.0
         self._last_rec_t = -1.0
         self._last_pos_ms = -1
@@ -352,54 +350,27 @@ class GameView(QWidget):
         self.shared.request_player_views(())
         self.shared.set_reference_aspect(None)
         if self.player is not None:
-            self.player.positionChanged.disconnect(self._on_position)
-            self.player.mediaStatusChanged.disconnect(self._on_status)
-            self.player.errorOccurred.disconnect(self._on_player_error)
-            self.video_sink.videoFrameChanged.disconnect(self._on_video_frame)
             self.player.stop()
-            for item in (self.player, self.audio_output, self.video_sink):
-                item.deleteLater()
-            self.player = self.audio_output = self.video_sink = None
+            self.player = None
 
     def _setup_player(self, song) -> None:
-        self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
-        self.audio_output.setVolume(1.0)
-        self.player.setAudioOutput(self.audio_output)
-        self.video_sink = QVideoSink(self)
-        self.player.setVideoSink(self.video_sink)
-        self.video_sink.videoFrameChanged.connect(self._on_video_frame)
+        if self.media is None:
+            self.media = SongPlayback(self)
+            self.media.positionChanged.connect(self._on_position)
+            self.media.mediaStatusChanged.connect(self._on_status)
+            self.media.errorOccurred.connect(self._on_player_error)
+            self.media.imageReady.connect(self._on_video_image)
+        self.player = self.media
+        url = QUrl()
+        if song.path:
+            for name in ("song.mp4", "song.mp3"):
+                candidate = Path(song.path) / name
+                if candidate.exists():
+                    url = QUrl.fromLocalFile(str(candidate))
+                    break
+        self.media.open(url)
 
-        song_dir = Path(song.path) if getattr(song, "path", None) else None
-        media = None
-        if song_dir:
-            cand = song_dir / "song.mp4"
-            if cand.exists():
-                media = cand
-            else:
-                cand2 = song_dir / "song.mp3"
-                if cand2.exists():
-                    media = cand2
-        self.player.positionChanged.connect(self._on_position)
-        self.player.mediaStatusChanged.connect(self._on_status)
-        self.player.errorOccurred.connect(self._on_player_error)
-        if media is not None:
-            self.player.setSource(QUrl.fromLocalFile(str(media)))
-            self.player.play()
-
-    def _on_video_frame(self, frame: QVideoFrame) -> None:
-        # Converting a decoded 4K frame is expensive. Throttle before toImage
-        # and shrink oversized images before handing them to the paint event.
-        now = time.monotonic()
-        if now - self._last_video_wall < self._min_frame_interval:
-            return
-        self._last_video_wall = now
-        image = frame.toImage()
-        if image.isNull():
-            return
-        target = self.video_widget.size()
-        if not target.isEmpty() and (image.width() > target.width() or image.height() > target.height()):
-            image = image.scaled(target, Qt.KeepAspectRatio, Qt.FastTransformation)
+    def _on_video_image(self, image: QImage) -> None:
         self.video_widget.set_image(image)
 
     def update_frame(self, image) -> None:

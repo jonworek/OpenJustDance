@@ -9,7 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QKeyEvent
-from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QStatusBar, QWidget
 
@@ -18,6 +18,7 @@ from apps.desktop.settings import Settings
 from apps.desktop.threads import CameraThread, TrackedPerson
 from apps.desktop.ui import navigation
 from apps.desktop.ui.game_view import GameView
+from apps.desktop.ui.playback import _MediaWorker
 from apps.desktop.ui.stage_widgets import stars_for_accuracy
 from apps.desktop.ui.views import MainWindow
 from engine.pose_engine.skeleton import Pose
@@ -69,12 +70,9 @@ def app():
 def window(app, tmp_path, monkeypatch):
     def setup_media(view, _song):
         view.player = TestMedia(view)
-        view.audio_output = QObject(view)
-        view.video_sink = QVideoSink(view)
         view.player.positionChanged.connect(view._on_position)
         view.player.mediaStatusChanged.connect(view._on_status)
         view.player.errorOccurred.connect(view._on_player_error)
-        view.video_sink.videoFrameChanged.connect(view._on_video_frame)
 
     folder = tmp_path / "songs" / "test-song"
     folder.mkdir(parents=True)
@@ -299,15 +297,14 @@ def test_frame_aspect_centering_and_uncropped_borders(window):
     game = win.game_view
     vertical = QImage(72, 128, QImage.Format_RGB32)
     vertical.fill(QColor("red"))
-    game._on_video_frame(QVideoFrame(vertical))
+    game._on_video_image(vertical)
     shot = game.video_widget.grab().toImage()
     assert shot.pixelColor(0, shot.height() // 2) == QColor("black")
     assert shot.pixelColor(shot.width() // 2, 0) == QColor("red")
     assert shot.pixelColor(shot.width() // 2, shot.height() - 1) == QColor("red")
-    game._last_video_wall = 0
     wide = QImage(160, 90, QImage.Format_RGB32)
     wide.fill(QColor("green"))
-    game._on_video_frame(QVideoFrame(wide))
+    game._on_video_image(wide)
     shot = game.video_widget.grab().toImage()
     assert shot.pixelColor(1, 1) == QColor("green")
     assert shot.pixelColor(shot.width() - 2, shot.height() - 2) == QColor("green")
@@ -542,8 +539,9 @@ def test_keyboard_repeat_schedule_and_video_throttle(window):
             return QImage()
 
     frame = Frame()
-    win.game_view._on_video_frame(frame)
-    win.game_view._on_video_frame(frame)
+    worker = _MediaWorker()
+    worker._frame(frame)
+    worker._frame(frame)
     assert frame.converted == 1
 
 
