@@ -53,7 +53,7 @@ def test_developer_mode_default_and_roundtrip(tmp_path, monkeypatch):
     from apps.desktop.settings import Settings
 
     monkeypatch.setenv("APPDATA", str(tmp_path))
-    # Default: PiP layout (small camera overlay, big reference video)
+    # Default: TV stage layout
     assert Settings().developer_mode is False
     s = Settings()
     s.developer_mode = True
@@ -85,26 +85,23 @@ def test_settings_view_developer_mode_checkbox(tmp_path, monkeypatch):
     assert view.dev_mode.isChecked() is True
 
 
-def test_game_view_pip_and_legacy_layout():
-    from apps.desktop.settings import Settings
+def test_game_view_stage_and_legacy_layout():
     from apps.desktop.threads import SharedState
     from apps.desktop.ui.views import GameView
 
     _app()
     view = GameView(SharedState())
-    # default = PiP: camera label floats over the reference video
+    view.watching = False
     assert view._developer_mode is False
-    assert view.camera_label.parent() is view.video_card
-    assert view.camera_label.maximumWidth() <= 320
-    # legacy developer view: camera back in the stacked container
+    assert view.video_widget.parent() is view
+    assert view.video_card.isHidden()
     view.apply_layout_mode(True)
     assert view._developer_mode is True
+    assert view.video_widget.parent() is view.video_card
     assert view.camera_label.parent() is view.cam_container
-    assert view.camera_label.maximumWidth() > 320
-    # back to PiP
     view.apply_layout_mode(False)
-    assert view.camera_label.parent() is view.video_card
-    del view
+    assert view.video_widget.parent() is view
+    assert view.video_card.isHidden()
 
 
 def test_settings_view_language_combo_and_save(tmp_path, monkeypatch):

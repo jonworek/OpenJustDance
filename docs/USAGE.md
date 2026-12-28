@@ -4,20 +4,30 @@ How to play, import videos, and use the CLI. For the file spec see [SONG_FORMAT.
 
 ## Play a song
 
-1. `uv run openjustdance`
-2. `Play → SongSelect` — pick a song (`[N dancers]` badge), or import one below.
-3. `PlayerCount` — choose 1–4 players.
-4. `Join` — hold a T-pose until the bar fills (or `Add manually`).
-5. `DancerSelect` — each player picks any reference dancer (repeats allowed). Auto-skipped for 1-dancer songs.
-6. `Calibration` — stand still until the countdown.
-7. `Game` — follow the large reference video; your camera is the small overlay. Ratings appear live (`Perfect / Great / Good / Ok / Miss`).
-8. `Result` — score, stars, per-player breakdown, comparison scrubber.
+1. Run `uv run openjustdance` and choose **Play**.
+2. Pick a song by its cover, title and artist. Search by title or artist, or import a local video.
+3. Choose 1–4 players and continue to the lobby.
+4. Hold your arms out to join, or choose **Add player** while in view. When everyone has joined, choose **Start**. Choose **Just watch** at any time in the lobby to play the video without a camera or players.
+5. Pick a dancer to follow. Players can share the same dancer. Songs with one dancer skip this step.
+6. Stand where the camera can see your whole body and hold still for the countdown.
+7. Follow the video. Your card shows your zoomed camera view, the last move rating, your score, and your stars. Step back into view if prompted.
+8. At the end, compare scores, stars, best combos and accuracy. Choose **See my moves** to see the recorded pose comparison. **Just watch** returns to the song list at the end.
 
-Tips: mirror is on by default; if scores look permanently low with a vertical reference video, check that `reference_aspect` was sealed (import path does it automatically).
+| Action | Keyboard | Controller |
+|---|---|---|
+| Move focus | Arrow keys | D-pad or left stick |
+| Confirm | Enter | A |
+| Back | Backspace | B |
+| Pause or resume a song | Backspace | B or Start |
+| Toggle full screen | F11 | |
+
+Select **Quit song** from the pause panel to return to the song list. The highlighted outline shows which control Enter or A will activate. Backspace deletes text when the search field has focus.
+
+Enable **Start in full screen** in Settings to save your startup preference. Camera mirroring is on by default.
 
 ## Import from the UI
 
-`SongSelect → Import video…` (or drop a video onto the drop zone):
+Choose **Import video…** from the song list or drop a video onto the song list screen.
 
 - Fields: `Title* / Artist / Folder slug / Rotation Auto/0/90/180/270 / FPS Auto (max 30) / Nº dancers 1–4 / Long side 320..1920 (default 1280)`. The dialog shows a `WxH · vertical/horizontal` hint.
 - Backend: `QProcess python -m tools.pose_extractor.proc_entry payload.json`; progress polls `progress.json ~8 Hz`; cancel via `cancel.flag` + `kill()` after 3 s; partial dir cleaned on cancel; `import.log` tail shown on `exit != 0`.
@@ -98,9 +108,8 @@ Outputs in `out_dir/`: `song.json`, `song.mp4` (copy), `song.mp3` (`ffmpeg libmp
 | `perfect/great/good/ok_threshold` | `0..1` spins | `0.05/0.10/0.20/0.30` |
 | `angle_weight` | `0..1` | `0.30` |
 | `smooth_alpha` | `0..1` | `0.5` |
-| `developer_mode` | bool | `false` (PiP; `true` = side-by-side) |
-
-Hardware line shows `gpu_summary()`.
+| `developer_mode` | bool | `false` (stacked game view and diagnostics when enabled) |
+| `fullscreen` | bool | `false` |
 
 ## Engine server (optional)
 

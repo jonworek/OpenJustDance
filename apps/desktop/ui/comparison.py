@@ -486,7 +486,6 @@ class PoseComparisonWidget(QWidget):
 
         self.btn_play = QPushButton(tr(self._lang, "comp.play"))
         self.btn_play.clicked.connect(self._toggle_play)
-        self.btn_play.setFixedWidth(110)
         try:
             from apps.desktop.ui.icons import set_button_icon as _set_icon
 
@@ -713,7 +712,7 @@ class PoseComparisonWidget(QWidget):
         # color rating
         colors = {"Perfect": "#00e676", "Great": "#76ff03", "Good": "#ffd600", "Ok": "#ff9100", "Miss": "#ff5252", "Neutral": "#888", "—": "#888"}
         col = colors.get(rating, "#888")
-        self.rating_label.setText(rating)
+        self.rating_label.setText(tr(self._lang, f"rating.{rating}") if rating in colors and rating != "—" else rating)
         self.rating_label.setStyleSheet(f"QLabel#rating {{ color: {col}; }}")
 
     def retranslate(self, lang: str | None = None) -> None:

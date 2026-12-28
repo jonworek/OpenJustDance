@@ -7,7 +7,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -15,7 +14,6 @@ from PySide6.QtWidgets import (
 from apps.desktop.i18n import count_labels as _count_labels
 from apps.desktop.i18n import normalize_lang, tr
 from apps.desktop.ui.icons import set_button_icon
-from apps.desktop.ui.responsive import scrollable
 from apps.desktop.ui.theme import COLORS
 
 
@@ -29,14 +27,12 @@ class PlayerCountView(QWidget):
         self._selected = 1
         self._lang = "en"
 
-        content = QWidget()
-        lay = QVBoxLayout(content)
+        lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 24, 24, 24)
 
         self.title_label = QLabel("")
         self.title_label.setObjectName("display")
         self.title_label.setAlignment(Qt.AlignCenter)
-        self.title_label.setStyleSheet("font-size: 40px;")
 
         self.hint = QLabel("")
         self.hint.setObjectName("hint")
@@ -59,7 +55,6 @@ class PlayerCountView(QWidget):
             btn.setObjectName("countCard")
             btn.setCheckable(True)
             btn.setMinimumSize(120, 120)
-            btn.setMaximumSize(160, 160)
             btn.clicked.connect(lambda checked=False, v=n: self._pick(v))
             self.buttons.append(btn)
             cards_row.addWidget(btn)
@@ -96,12 +91,14 @@ class PlayerCountView(QWidget):
         lay.addLayout(btn_row2)
         lay.addStretch(1)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(scrollable(content, self))
-
         self.retranslate("en")
         self._refresh()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        side = min(round(self.width() * 0.20), round(self.height() * 0.22))
+        for button in self.buttons:
+            button.setFixedSize(side, side)
 
     def retranslate(self, lang: str | None = None) -> None:
         if lang is not None:
@@ -138,6 +135,8 @@ class PlayerCountView(QWidget):
     def _pick(self, n: int) -> None:
         self._selected = int(n)
         self._refresh()
+        if self.isVisible():
+            self.confirm_btn.setFocus()
 
     def _refresh(self) -> None:
         for i, btn in enumerate(self.buttons, start=1):

@@ -1,0 +1,605 @@
+"""Exercise the desktop play flow and stage at TV sizes without devices."""
+
+import os
+
+import numpy as np
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QKeyEvent
+from PySide6.QtMultimedia import QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QStatusBar, QWidget
+
+from apps.desktop.i18n import tr
+from apps.desktop.settings import Settings
+from apps.desktop.threads import CameraThread, TrackedPerson
+from apps.desktop.ui import navigation
+from apps.desktop.ui.game_view import GameView
+from apps.desktop.ui.stage_widgets import stars_for_accuracy
+from apps.desktop.ui.views import MainWindow
+from engine.pose_engine.skeleton import Pose
+from shared.dance_format.loader import save_song
+from shared.dance_format.models import DancerPose, FramePose, Song
+
+SIZES = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)]
+JOINTS = {"head": [0, 1, 0, 1], "left_shoulder": [-0.5, 0.5, 0, 1],
+          "right_shoulder": [0.5, 0.5, 0, 1], "left_hip": [-0.4, 0, 0, 1],
+          "right_hip": [0.4, 0, 0, 1]}
+
+
+class TestMedia(QObject):
+    __test__ = False
+    positionChanged = Signal(int)
+    mediaStatusChanged = Signal(object)
+    errorOccurred = Signal(object, str)
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.state = QMediaPlayer.PlayingState
+        self.position_ms = 0
+
+    def pause(self):
+        self.state = QMediaPlayer.PausedState
+
+    def play(self):
+        self.state = QMediaPlayer.PlayingState
+
+    def stop(self):
+        self.state = QMediaPlayer.StoppedState
+
+    def playbackState(self):
+        return self.state
+
+    def position(self):
+        return self.position_ms
+
+    def duration(self):
+        return 92500
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(app, tmp_path, monkeypatch):
+    def setup_media(view, _song):
+        view.player = TestMedia(view)
+        view.audio_output = QObject(view)
+        view.video_sink = QVideoSink(view)
+        view.player.positionChanged.connect(view._on_position)
+        view.player.mediaStatusChanged.connect(view._on_status)
+        view.player.errorOccurred.connect(view._on_player_error)
+        view.video_sink.videoFrameChanged.connect(view._on_video_frame)
+
+    folder = tmp_path / "songs" / "test-song"
+    folder.mkdir(parents=True)
+    song = Song("A Rather Long Song Title for Checking the Layout",
+                "Someone featuring Somebody Else", 15.0, 92.5,
+                poses=[FramePose(0, dancers=[DancerPose(i, JOINTS) for i in range(4)])],
+                path=folder, num_dancers=4, reference_aspect=16 / 9)
+    save_song(song, folder / "song.json")
+    image = QImage(100, 100, QImage.Format_RGB32)
+    image.fill(QColor("orange"))
+    assert image.save(str(folder / "cover.png"))
+
+    monkeypatch.setattr(GameView, "_setup_player", setup_media)
+    monkeypatch.setattr(MainWindow, "ensure_camera", lambda self: None)
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    win = MainWindow(Settings(songs_dir=str(folder.parent)))
+    win.show()
+    win.activateWindow()
+    app.processEvents()
+    yield win, win.song_view.songs[0]
+    win.close()
+    app.processEvents()
+
+
+def focus_on(button):
+    assert button.isVisible() and button.isEnabled() and button.hasFocus()
+
+
+def key(keycode):
+    focus = QApplication.focusWidget()
+    assert focus is not None
+    QTest.keyClick(focus, keycode)
+    QApplication.processEvents()
+
+
+def rect_in(widget, parent):
+    return QRect(widget.mapTo(parent, QPoint(0, 0)), widget.size())
+
+
+def set_tracks(shared, ids):
+    pose = Pose.from_dict(JOINTS)
+    shared.update_multi({tid: TrackedPerson(tid, (0, 0, 50, 100), pose, pose, pose)
+                         for tid in ids}, 1, 85)
+
+
+def assert_screen(window, view):
+    assert window.stack.currentWidget() is view
+    focus = QApplication.focusWidget()
+    assert view.isAncestorOf(focus)
+    focus_on(focus)
+    for widget in view.findChildren(QPushButton):
+        if widget.isVisibleTo(view):
+            assert view.rect().contains(rect_in(widget, view)), widget.text()
+            assert widget.fontMetrics().horizontalAdvance(widget.text()) <= widget.width(), widget.text()
+    for label in view.findChildren(QLabel):
+        if label.isVisibleTo(view) and label.text().strip() and "<" not in label.text():
+            assert view.rect().contains(rect_in(label, view)), label.text()
+            minimum = 0.045 if label.objectName() in ("title", "display") else 0.02
+            assert label.font().pixelSize() >= window.height() * minimum, label.text()
+
+
+@pytest.mark.parametrize("size", SIZES)
+@pytest.mark.parametrize("lang", ["en", "es"])
+@pytest.mark.parametrize("count", [1, 2, 3, 4])
+def test_stage_and_play_flow_for_every_size_language_and_player_count(window, size, lang, count):
+    win, song = window
+    win.resize(*size)
+    win.apply_language(lang)
+    QApplication.processEvents()
+    assert win.size().toTuple() == size
+    assert not win.findChild(QStatusBar)
+    assert_screen(win, win.menu_view)
+    focus_on(win.menu_view.play)
+    focused_button = win.menu_view.play.grab().toImage()
+    assert focused_button.pixelColor(2, focused_button.height() // 2) == QColor("#FFF2A8")
+    key(Qt.Key_Return)
+    assert_screen(win, win.song_view)
+    focus_on(win.song_view.play_btn)
+    assert not win.song_view.list_widget.item(0).icon().isNull()
+    assert song.title in win.song_view.info.text() and song.artist in win.song_view.info.text()
+    assert "fps" not in win.song_view.info.text()
+    key(Qt.Key_Return)
+    assert_screen(win, win.player_count_view)
+    for _ in range(count - 1):
+        key(Qt.Key_Right)
+    key(Qt.Key_Return)
+    focus_on(win.player_count_view.confirm_btn)
+    key(Qt.Key_Return)
+    assert_screen(win, win.join_view)
+    focus_on(win.join_view.just_watch_btn)
+    assert win.join_view.just_watch_btn.objectName() == "justWatchButton"
+    assert not win.join_view.status_label.isVisible()
+    ids = list(range(50, 50 + count))
+    set_tracks(win.shared, ids)
+    key(Qt.Key_Up)
+    focus_on(win.join_view.add_btn)
+    for _ in ids:
+        key(Qt.Key_Return)
+    focus_on(win.join_view.start_btn)
+    assert "Track" not in win.join_view.list_label.text()
+    key(Qt.Key_Return)
+    assert_screen(win, win.dancer_view)
+    for _ in ids:
+        key(Qt.Key_Return)
+    focus_on(win.dancer_view.confirm_btn)
+    key(Qt.Key_Return)
+    assert_screen(win, win.calibration_view)
+    assert not win.calibration_view.status_label.isVisible()
+    win.calibration_view._countdown_value = 1
+    win.calibration_view._tick_countdown()
+    QApplication.processEvents()
+
+    game = win.game_view
+    assert_screen(win, game)
+    focus_on(game.pause_button)
+    video = rect_in(game.video_widget, win)
+    assert video.width() * video.height() >= 0.62 * size[0] * size[1]
+    assert abs(video.width() - video.height() * 16 / 9) <= 1
+    assert win.shared.player_view_request()[1] == tuple(ids)
+    for other in game.findChildren(QWidget):
+        if other.isVisible() and other is not game.video_widget:
+            assert not rect_in(other, win).intersects(video), other.objectName()
+    cards = [game.findChild(QWidget, f"playerCard{i}") for i in range(1, count + 1)]
+    for number, card in enumerate(cards, 1):
+        assert card.name_label.text() == tr(lang, "stage.player", n=number)
+        assert card.score_label.text() == "0"
+        assert len(card.stars_label.text()) == 5
+        assert card.geometry().left() > game.video_widget.geometry().right()
+        assert game.rect().contains(card.geometry())
+        assert card.size() == cards[0].size()
+        if count <= 2:
+            assert 2 * card.height() <= game.height()
+        if number > 1:
+            assert card.geometry().top() > cards[number - 2].geometry().bottom()
+    assert len({card.color for card in cards}) == count
+    game.player.positionChanged.emit(62100)
+    assert game.time_label.text() == "1:02 / 1:32"
+    assert game.progress.value() == 67
+    assert game.song_title.text() == song.title and game.song_artist.text() == song.artist
+
+    game._tick()
+    assert all(int(card.score_label.text()) > 0 for card in cards)
+    set_tracks(win.shared, ids[1:])
+    before = cards[0].score_label.text()
+    game._tick()
+    assert cards[0].rating_label.text() == tr(lang, "stage.step_into_view")
+    assert cards[0].score_label.text() == before
+    set_tracks(win.shared, ids)
+    game._tick()
+    assert cards[0].rating_label.text() != tr(lang, "stage.step_into_view")
+    assert int(cards[0].score_label.text()) > int(before)
+
+    key(Qt.Key_Backspace)
+    assert game.player.playbackState() == QMediaPlayer.PausedState
+    focus_on(game.resume_button)
+    assert game.pause_panel.objectName() == "pausePanel"
+    assert game.resume_button.objectName() == "resumeButton"
+    assert game.quit_song_button.objectName() == "quitSongButton"
+    assert rect_in(game.pause_panel, win).intersects(video)
+    scores = [ctrl.total_points for ctrl in game.multi_controllers.values()]
+    game._last_advance_wall = -100
+    game._tick()
+    assert [ctrl.total_points for ctrl in game.multi_controllers.values()] == scores
+    key(Qt.Key_Backspace)
+    assert game.player.playbackState() == QMediaPlayer.PlayingState
+    assert game._last_advance_wall > 0
+    game.player.mediaStatusChanged.emit(QMediaPlayer.EndOfMedia)
+    QApplication.processEvents()
+    assert_screen(win, win.result_view)
+    assert not win.shared.player_view_request()[1]
+    assert not win.result_view.comparison.isVisible()
+    focus_on(win.result_view.replay_btn)
+    key(Qt.Key_Left)
+    focus_on(win.result_view.see_moves_btn)
+    key(Qt.Key_Return)
+    assert win.result_view.comparison.isVisible()
+    key(Qt.Key_Backspace)
+    assert not win.result_view.comparison.isVisible()
+
+
+@pytest.mark.parametrize("size", SIZES)
+@pytest.mark.parametrize("lang", ["en", "es"])
+def test_watch_without_camera_end_quit_and_start_normal_game(window, size, lang):
+    win, song = window
+    win.resize(*size)
+    win.apply_language(lang)
+    win._go_player_count(song)
+    win._on_player_count(4)
+    win._on_camera_failed("technical backend error from camera")
+    assert win.join_view.camera_warning.text() == tr(lang, "stage.camera_problem")
+    assert win.join_view.camera_warning.isVisible()
+    key(Qt.Key_Return)
+    game = win.game_view
+    assert game.watching and not game.cards and not game.multi_controllers
+    area = game.video_widget.width() * game.video_widget.height()
+    assert area >= 0.75 * size[0] * size[1]
+    assert not win.shared.player_view_request()[1]
+    game.player.mediaStatusChanged.emit(QMediaPlayer.EndOfMedia)
+    assert win.stack.currentWidget() is win.song_view
+
+    win._go_player_count(song)
+    win._on_player_count(1)
+    player = win.player_manager.claim(71)
+    player.controller.total_points = 923
+    win._start_game()
+    assert not game.watching
+    assert game.cards[1].score_label.text() == "0"
+    assert player.controller.total_points == 0
+    assert win.shared.player_view_request()[1] == (71,)
+    key(Qt.Key_Backspace)
+    key(Qt.Key_Down)
+    focus_on(game.quit_song_button)
+    key(Qt.Key_Return)
+    assert win.stack.currentWidget() is win.song_view
+
+
+def test_frame_aspect_centering_and_uncropped_borders(window):
+    win, song = window
+    win.resize(1280, 720)
+    win.current_song = song
+    win._start_watching()
+    game = win.game_view
+    vertical = QImage(72, 128, QImage.Format_RGB32)
+    vertical.fill(QColor("red"))
+    game._on_video_frame(QVideoFrame(vertical))
+    shot = game.video_widget.grab().toImage()
+    assert shot.pixelColor(0, shot.height() // 2) == QColor("black")
+    assert shot.pixelColor(shot.width() // 2, 0) == QColor("red")
+    assert shot.pixelColor(shot.width() // 2, shot.height() - 1) == QColor("red")
+    game._last_video_wall = 0
+    wide = QImage(160, 90, QImage.Format_RGB32)
+    wide.fill(QColor("green"))
+    game._on_video_frame(QVideoFrame(wide))
+    shot = game.video_widget.grab().toImage()
+    assert shot.pixelColor(1, 1) == QColor("green")
+    assert shot.pixelColor(shot.width() - 2, shot.height() - 2) == QColor("green")
+
+
+def test_results_ties_and_shared_star_thresholds(window):
+    win, song = window
+    multi = {1: {"score": 4000, "accuracy": 20, "max_combo": 12},
+             2: {"score": 5000, "accuracy": 80, "max_combo": 24},
+             3: {"score": 5000, "accuracy": 60, "max_combo": 18}}
+    win._show_results({"summary": {"multi": multi}, "song": song})
+    view = win.result_view
+    cards = [view.findChild(QWidget, f"resultCard{id_}") for id_ in (2, 3, 1)]
+    assert [c.property("place") for c in cards] == [1, 1, 3]
+    QApplication.processEvents()
+    assert [c.x() for c in cards] == sorted(c.x() for c in cards)
+    assert ["★★★★★", "★★★★☆", "★★☆☆☆"] == [
+        next(label.text() for label in c.findChildren(QLabel) if "★" in label.text())
+        for c in cards
+    ]
+    assert [stars_for_accuracy(x) for x in (0, 19.9, 20, 40, 60, 80, 100)] == [1, 1, 2, 3, 4, 5, 5]
+
+
+def test_crops_are_capture_resolution_and_follow_track_through_crossing(window):
+    win, song = window
+    win.current_song = song
+    manager = win.player_manager
+    manager.claim(71)
+    manager.claim(15)
+    win._start_game()
+    shared = win.shared
+    camera = CameraThread(win.settings, shared)
+    request = shared.player_view_request()
+    full = np.zeros((720, 1280, 3), dtype=np.uint8)
+    left, right = (110, 100, 50, 140), (470, 100, 50, 140)
+    full[:, :640] = (0, 0, 255)
+    full[:, 640:] = (255, 0, 0)
+    camera._publish_crops(full, (640, 360), {71: left, 15: right}, request, 1.0)
+    images = shared.snapshot_player_views()
+    assert set(images) == {71, 15}
+    assert images[71].height() >= 280
+    assert images[71].pixelColor(images[71].rect().center()) == QColor("red")
+    assert images[15].pixelColor(images[15].rect().center()) == QColor("blue")
+    set_tracks(shared, [71, 15])
+    win.game_view._tick()
+    assert win.game_view.cards[1].preview._image.cacheKey() == images[71].cacheKey()
+    assert win.game_view.cards[2].preview._image.cacheKey() == images[15].cacheKey()
+
+    full[:, :640] = (255, 0, 0)
+    full[:, 640:] = (0, 0, 255)
+    for step in range(1, 16):
+        camera._publish_crops(full, (640, 360), {15: left, 71: right}, request, 1 + step * 0.067)
+    win.game_view._tick()
+    for player, color in ((1, "red"), (2, "blue")):
+        image = win.game_view.cards[player].preview._image
+        assert image.pixelColor(image.rect().center()) == QColor(color)
+    win.game_view.quit_song()
+    shared.publish_player_views(request, images)
+    assert not shared.snapshot_player_views()
+
+
+def pad_state(**pressed):
+    return {"x": 0, "y": 0, "hat": (0, 0), "a": False, "b": False, "start": False} | pressed
+
+
+def test_pad_inactive_hotplug_search_backspace_and_pause(window, monkeypatch):
+    win, song = window
+    win.navigation._poll_timer.stop()
+    devices = {1: pad_state(a=True)}
+    monkeypatch.setattr(win.navigation._joysticks, "states", lambda: devices.items())
+    with monkeypatch.context() as inactive:
+        inactive.setattr(win, "isActiveWindow", lambda: False)
+        win.navigation._poll()
+    assert win.stack.currentWidget() is win.menu_view
+    win.navigation._poll()  # A is still held after the ignored background press.
+    assert win.stack.currentWidget() is win.menu_view
+    devices.clear()
+    win.navigation._poll()
+    devices[2] = pad_state(a=True)
+    win.navigation._poll()
+    assert win.stack.currentWidget() is win.song_view
+
+    search = win.song_view.search_edit
+    search.setFocus()
+    QTest.keyClicks(search, "ab")
+    key(Qt.Key_Backspace)
+    assert search.text() == "a"
+    assert win.stack.currentWidget() is win.song_view
+    win.current_song = song
+    win._start_watching()
+    for input_ in ("start", "b"):
+        devices[2] = pad_state(**{input_: True})
+        win.navigation._poll()
+        assert win.game_view.paused
+        win.navigation._poll()
+        assert win.game_view.paused
+        devices[2] = pad_state()
+        win.navigation._poll()
+        devices[2] = pad_state(**{input_: True})
+        win.navigation._poll()
+        assert not win.game_view.paused
+        devices[2] = pad_state()
+        win.navigation._poll()
+    release = QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier)
+    QApplication.sendEvent(win.game_view.pause_button, release)
+    assert not win.game_view.paused
+
+
+def test_joystick_init_failure_keeps_keyboard_and_logs_once(app, monkeypatch, caplog):
+    def unavailable():
+        raise ImportError("pygame-ce missing")
+
+    monkeypatch.setattr(navigation, "JoystickInput", unavailable)
+    win = MainWindow(Settings())
+    win.show()
+    win.activateWindow()
+    QApplication.processEvents()
+    try:
+        key(Qt.Key_Return)
+        assert win.stack.currentWidget() is win.song_view
+        assert sum("Controller input unavailable" in record.message for record in caplog.records) == 1
+    finally:
+        win.close()
+
+
+def test_fullscreen_persistence_and_preexisting_settings(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    path = Settings._config_path()
+    path.parent.mkdir()
+    path.write_text('{"language": "es", "camera_index": 2, "mirror": false}', encoding="utf-8")
+    previous = Settings.load()
+    assert (previous.language, previous.camera_index, previous.mirror, previous.fullscreen) == (
+        "es", 2, False, False,
+    )
+    win = MainWindow(previous)
+    win.show()
+    win.activateWindow()
+    QApplication.processEvents()
+    try:
+        key(Qt.Key_F11)
+        assert win.isFullScreen()
+        key(Qt.Key_F11)
+        assert not win.isFullScreen()
+        win.settings_view.fullscreen.setChecked(True)
+        win.settings_view._save()
+        restored = Settings.load()
+        assert restored.fullscreen and restored.language == "es" and restored.camera_index == 2
+    finally:
+        win.close()
+    startup = MainWindow(restored)
+    startup.show()
+    assert startup.isFullScreen()
+    startup.close()
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_camera_capture_uses_full_resolution_without_changing_detector_input(
+    window, monkeypatch, requested,
+):
+    from types import SimpleNamespace
+
+    import apps.desktop.threads as camera_module
+    from apps.desktop.ui.player_crop import PLAYER_VIEW_ASPECT, player_crop_rect
+
+    win, _ = window
+    shared = win.shared
+    camera = CameraThread(Settings(mirror=False), shared)
+    camera.set_multi(True)
+    if requested:
+        shared.request_player_views((9,))
+    capture = np.full((720, 1280, 3), 120, dtype=np.uint8)
+    capture[:, ::2, :] = 160
+    detection_boxes = {(8, (200, 50, 80, 200))}
+    observed_sizes = []
+
+    class Camera:
+        sent_frame = False
+
+        def read(self):
+            if not self.sent_frame:
+                self.sent_frame = True
+                return capture.copy()
+            camera._stop.set()
+            return None
+
+        def release(self):
+            pass
+
+    def detect(frame, *args, **kwargs):
+        observed_sizes.append(frame.shape)
+        return [(slot, box, Pose.from_dict(JOINTS)) for slot, box in detection_boxes]
+
+    backend = SimpleNamespace(close=lambda: None, name="test")
+    monkeypatch.setattr(camera_module, "create_backend", lambda _: backend)
+    monkeypatch.setattr(camera_module, "open_camera_with_fallback", lambda *args: (Camera(), None, None))
+    monkeypatch.setattr(camera_module, "create_live_yolo_backend", lambda *args: (backend, None))
+    monkeypatch.setattr(camera_module, "get_multi_backends", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(camera_module, "track_multi_poses", detect)
+    camera.run()
+
+    assert observed_sizes == [(360, 640, 3)]
+    assert set(shared.snapshot_multi()[0]) == {9}
+    images = shared.snapshot_player_views()
+    assert bool(images) is requested
+    if requested:
+        image = images[9]
+        x, _, width, height = player_crop_rect((400, 100, 160, 400), 1280, 720, PLAYER_VIEW_ASPECT)
+        assert image.size().toTuple() == (width, height)
+        assert image.pixelColor(0, 0).red() == int(capture[0, x, 2])
+        assert image.pixelColor(1, 0).red() == int(capture[0, x + 1, 2])
+
+
+def test_keyboard_repeat_schedule_and_video_throttle(window):
+    win, song = window
+    QTest.keyPress(win.menu_view.play, Qt.Key_Down)
+    focus_on(win.menu_view.settings_btn)
+    assert win.navigation._key_timer.interval() == 400
+    win.navigation._repeat_key()
+    focus_on(win.menu_view.quit_btn)
+    assert win.navigation._key_timer.interval() == 120
+    QTest.keyRelease(win.menu_view.quit_btn, Qt.Key_Down)
+    assert not win.navigation._key_timer.isActive()
+
+    win.current_song = song
+    win._start_watching()
+
+    class Frame:
+        converted = 0
+
+        def toImage(self):
+            self.converted += 1
+            return QImage()
+
+    frame = Frame()
+    win.game_view._on_video_frame(frame)
+    win.game_view._on_video_frame(frame)
+    assert frame.converted == 1
+
+
+def test_sdl_joystick_polling_and_device_mapping(app):
+    import ctypes
+
+    import pygame
+
+    input_ = navigation.JoystickInput()
+    sdl = input_._sdl
+    sdl.SDL_JoystickOpen.argtypes = [ctypes.c_int]
+    sdl.SDL_JoystickOpen.restype = ctypes.c_void_p
+    sdl.SDL_JoystickClose.argtypes = [ctypes.c_void_p]
+    sdl.SDL_JoystickSetVirtualButton.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint8]
+    sdl.SDL_JoystickSetVirtualAxis.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int16]
+    index = sdl.SDL_JoystickAttachVirtual(1, 2, 16, 0)
+    assert index >= 0
+    joystick = sdl.SDL_JoystickOpen(index)
+    try:
+        instance, sample = list(input_.states())[-1]
+        assert sample == pad_state()
+        for button in (0, 1, 6, 11):
+            assert sdl.SDL_JoystickSetVirtualButton(joystick, button, 1) == 0
+        assert sdl.SDL_JoystickSetVirtualAxis(joystick, 1, 16384) == 0
+        sample = dict(input_.states())[instance]
+        assert sample == pad_state(y=pytest.approx(0.5, abs=0.001),
+                                   a=True, b=True, start=True, hat=(0, 1))
+    finally:
+        sdl.SDL_JoystickDetachVirtual(index)
+        sdl.SDL_JoystickClose(joystick)
+    assert instance not in dict(input_.states())
+    assert not pygame.display.get_init()
+    assert pygame.mixer.get_init() is None
+
+
+def test_replay_replaces_players_cards_and_score_state(window):
+    win, song = window
+    win.current_song = song
+    manager = win.player_manager
+    for tid in [41, 12, 29, 33]:
+        manager.claim(tid)
+    set_tracks(win.shared, [41, 12, 29, 33])
+    win._start_game()
+    game = win.game_view
+    game._tick()
+    assert len(game.cards) == 4
+    assert all(card.score_label.text() != "0" for card in game.cards.values())
+    game.player.mediaStatusChanged.emit(QMediaPlayer.EndOfMedia)
+    win.result_view.replay_btn.click()
+    win._on_player_count(2)
+    manager.claim(61)
+    manager.claim(62)
+    set_tracks(win.shared, [61, 62])
+    win._start_game()
+    assert [card.objectName() for card in game.cards.values()] == ["playerCard1", "playerCard2"]
+    assert game.findChild(QWidget, "playerCard3") is None
+    assert game.findChild(QWidget, "playerCard4") is None
+    assert all(card.score_label.text() == "0" for card in game.cards.values())
+    assert win.shared.player_view_request()[1] == (61, 62)

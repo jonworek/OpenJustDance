@@ -6,8 +6,11 @@ import threading
 import time
 import traceback
 
+import numpy as np
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
+
+from apps.desktop.ui.player_crop import PLAYER_VIEW_ASPECT, CropFollower
 
 from engine.normalize_engine import BodyNormalizer, PoseSmoother
 from engine.pose_engine import Camera, create_backend, draw_pose
@@ -121,9 +124,31 @@ class SharedState:
         self.brightness = 0.0
         self.fps = 0.0
         self.tracks: dict[int, TrackedPerson] = {}  # multi
+        self._view_request = (0, ())
+        self._player_views: dict[int, QImage] = {}
         self._bboxes: dict[int, tuple[int, int, int, int]] = {}
         self.frame_size: tuple[int, int] | None = None  # (w, h) of the processed frame
         self.reference_aspect: float | None = None  # Reference video W/H (set by GameView)
+
+    def request_player_views(self, track_ids) -> None:
+        with self._lock:
+            ids = tuple(tid for tid in track_ids if tid is not None)
+            if ids != self._view_request[1]:
+                self._view_request = self._view_request[0] + 1, ids
+                self._player_views = {}
+
+    def player_view_request(self):
+        with self._lock:
+            return self._view_request
+
+    def publish_player_views(self, request, images) -> None:
+        with self._lock:
+            if request == self._view_request:
+                self._player_views = images
+
+    def snapshot_player_views(self):
+        with self._lock:
+            return self._player_views.copy()
 
     def update(self, pose, raw_pose, timestamp, brightness) -> None:
         with self._lock:
@@ -215,6 +240,9 @@ class CameraThread(QThread):
 
     def __init__(self, settings, shared: SharedState, parent=None) -> None:
         super().__init__(parent)
+        self._crop_generation = -1
+        self._crop_followers = {}
+        self._last_crop_wall = -1.0
         self.settings = settings
         self.shared = shared
         self._stop = threading.Event()
@@ -271,9 +299,45 @@ class CameraThread(QThread):
         except Exception:
             return False
 
+    def _publish_crops(self, captured, detection_size, boxes, request, now):
+        """Crop unmarked pixels at capture resolution, keyed by track ID."""
+        if request != self.shared.player_view_request():
+            return
+        generation, track_ids = request
+        if generation != self._crop_generation:
+            self._crop_followers.clear()
+            self._crop_generation = generation
+        if not track_ids or now - self._last_crop_wall < 0.066:
+            return
+        self._last_crop_wall = now
+        frame_h, frame_w = captured.shape[:2]
+        work_w, work_h = detection_size
+        sx, sy = frame_w / work_w, frame_h / work_h
+        images = {}
+        for tid in track_ids:
+            if tid not in self._crop_followers:
+                self._crop_followers[tid] = CropFollower(PLAYER_VIEW_ASPECT)
+            box = boxes.get(tid)
+            if box is not None:
+                x, y, w, h = box
+                box = x * sx, y * sy, w * sx, h * sy
+            x, y, w, h = self._crop_followers[tid].update(box, frame_w, frame_h, now)
+            crop = np.ascontiguousarray(captured[y:y + h, x:x + w])
+            # QImage copies the sliced pixels into independently owned storage.
+            images[tid] = QImage(crop.data, w, h, w * 3, QImage.Format_BGR888).copy()
+        self.shared.publish_player_views(request, images)
+
+    @staticmethod
+    def _pose_crop_box(raw, width, height):
+        joints = [joint for joint in raw.joints.values() if joint.visibility >= 0.3]
+        if not joints:
+            return None
+        xs = [joint.x * width for joint in joints]
+        ys = [joint.y * height for joint in joints]
+        return min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
+
     def run(self) -> None:
         import cv2
-        import numpy as np
 
         try:
             self._backend = create_backend(self.settings.backend)
@@ -354,10 +418,17 @@ class CameraThread(QThread):
                 if mirror:
                     frame = cv2.flip(frame, 1)
 
+                view_request = self.shared.player_view_request()
+                captured = frame
+                crop_boxes = {}
                 h, w = frame.shape[:2]
                 if w > self.WORK_WIDTH:
                     scale = self.WORK_WIDTH / w
                     frame = cv2.resize(frame, (self.WORK_WIDTH, int(h * scale)))
+                elif view_request[1] and self.settings.developer_mode:
+                    # Developer mode can annotate its preview.
+                    frame = frame.copy()
+                work_h, work_w = frame.shape[:2]
                 # Seal the processed frame size: raw poses are in
                 # 0..1 of THIS frame; its aspect fixes the comparison.
                 # k pre-scales x into comparison space (1.0 = legacy).
@@ -429,7 +500,10 @@ class CameraThread(QThread):
                         raw = self._backend.detect(frame)
                         # draw single pose only (no multi colors)
                         if not raw.is_empty():
-                            draw_pose(frame, raw)
+                            if view_request[1]:
+                                crop_boxes[1] = self._pose_crop_box(raw, work_w, work_h)
+                            if self.settings.developer_mode:
+                                draw_pose(frame, raw)
                             normalized = normalizer.normalize(to_compare_space(raw, _k))
                             smoothed = smoother.smooth(normalized) if not normalized.is_empty() else normalized
                             self.shared.update(smoothed, raw, time.perf_counter(), brightness)
@@ -484,8 +558,10 @@ class CameraThread(QThread):
                                 continue
                             x0, y0, wb, hb = bbox
                             color_idx = (tid - 1) % len(PLAYER_COLORS)
-                            cv2.rectangle(frame, (x0, y0), (x0 + wb, y0 + hb), PLAYER_COLORS[color_idx], 2)
-                            cv2.putText(frame, f"ID {tid}", (x0, max(0, y0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, PLAYER_COLORS[color_idx], 2)
+                            crop_boxes[tid] = bbox
+                            if self.settings.developer_mode:
+                                cv2.rectangle(frame, (x0, y0), (x0 + wb, y0 + hb), PLAYER_COLORS[color_idx], 2)
+                                cv2.putText(frame, f"ID {tid}", (x0, max(0, y0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, PLAYER_COLORS[color_idx], 2)
                             norm = multi_norms.get(tid)
                             if norm is None:
                                 norm = BodyNormalizer()
@@ -499,22 +575,23 @@ class CameraThread(QThread):
                             tp = TrackedPerson(track_id=tid, bbox=(x0, y0, wb, hb), pose=raw, raw=raw, norm_pose=smoothed)
                             tp.timestamp = time.perf_counter()
                             tracks[tid] = tp
-                            Hh, Ww = frame.shape[:2]
-                            for name, joint in raw.joints.items():
-                                if joint.visibility < 0.3:
-                                    continue
-                                fx = int(joint.x * Ww)
-                                fy = int(joint.y * Hh)
-                                cv2.circle(frame, (fx, fy), 3, (255, 255, 255), -1)
-                                cv2.circle(frame, (fx, fy), 3, PLAYER_COLORS[color_idx], 1)
-                            from engine.pose_engine.skeleton import POSE_CONNECTIONS
-                            for a, b_ in POSE_CONNECTIONS:
-                                ja = raw.get(a); jb = raw.get(b_)
-                                if ja is None or jb is None or ja.visibility < 0.3 or jb.visibility < 0.3:
-                                    continue
-                                pa = (int(ja.x * Ww), int(ja.y * Hh))
-                                pb = (int(jb.x * Ww), int(jb.y * Hh))
-                                cv2.line(frame, pa, pb, PLAYER_COLORS[color_idx], 2)
+                            if self.settings.developer_mode:
+                                Hh, Ww = frame.shape[:2]
+                                for name, joint in raw.joints.items():
+                                    if joint.visibility < 0.3:
+                                        continue
+                                    fx = int(joint.x * Ww)
+                                    fy = int(joint.y * Hh)
+                                    cv2.circle(frame, (fx, fy), 3, (255, 255, 255), -1)
+                                    cv2.circle(frame, (fx, fy), 3, PLAYER_COLORS[color_idx], 1)
+                                from engine.pose_engine.skeleton import POSE_CONNECTIONS
+                                for a, b_ in POSE_CONNECTIONS:
+                                    ja = raw.get(a); jb = raw.get(b_)
+                                    if ja is None or jb is None or ja.visibility < 0.3 or jb.visibility < 0.3:
+                                        continue
+                                    pa = (int(ja.x * Ww), int(ja.y * Hh))
+                                    pb = (int(jb.x * Ww), int(jb.y * Hh))
+                                    cv2.line(frame, pa, pb, PLAYER_COLORS[color_idx], 2)
                         # YOLO only live: when it sees nobody, empty (no synthetics).
                         if not tracks:
                             self.shared.update(None, None, time.perf_counter(), brightness)
@@ -533,7 +610,10 @@ class CameraThread(QThread):
                             pass
                 else:
                     raw = self._backend.detect(frame)
-                    draw_pose(frame, raw)
+                    if view_request[1] and not raw.is_empty():
+                        crop_boxes[1] = self._pose_crop_box(raw, work_w, work_h)
+                    if self.settings.developer_mode:
+                        draw_pose(frame, raw)
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     h, w, _ = rgb.shape
                     qimg = QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
@@ -548,6 +628,9 @@ class CameraThread(QThread):
                     else:
                         self.shared.update_multi({}, time.perf_counter(), brightness)
 
+                if view_request[1]:
+                    self._publish_crops(captured, (work_w, work_h), crop_boxes,
+                                        view_request, time.monotonic())
                 dt = time.perf_counter() - t0
                 if dt > 0:
                     fps = fps * 0.9 + (1.0 / dt) * 0.1 if fps else 1.0 / dt
