@@ -1,33 +1,28 @@
-"""Neon Stage design system (tokens + QSS + helpers).
-
-Palette: dark graphite room + cyan spotlight + magenta only for rewards
-(the "signature": game progress and Perfect badge with cyan-to-magenta gradient).
-
-Usage:
-    from apps.desktop.ui.theme import APP_QSS, COLORS, FONTS, load_fonts
-
-    app.setStyleSheet(APP_QSS)  # or window.setStyleSheet(APP_QSS)
-"""
+"""Desktop stage palette, type scale and widget styling."""
 
 from __future__ import annotations
 
+import re
+from math import ceil
+from pathlib import Path
+
 COLORS = {
-    "bg0": "#0B0B10",      # app background
-    "bg1": "#14141C",      # cards / surfaces
-    "bg2": "#1D1D28",      # hover / raised
-    "bg3": "#23232E",      # list item hover
-    "line": "#2A2A38",     # borders
-    "text1": "#F2F2F5",    # primary
-    "text2": "#A6A6B8",    # secondary
-    "text3": "#6B6B80",    # tertiary / hints
-    "accent": "#00B0FF",   # cyan spotlight
-    "accent_hi": "#33C2FF",
-    "accent_dim": "#00344D",  # selection background
-    "accent2": "#E040FB",  # magenta, rewards ONLY
+    "bg0": "#130D24",      # app background
+    "bg1": "#211735",      # cards / surfaces
+    "bg2": "#302247",      # hover / raised
+    "bg3": "#3C2B58",      # list item hover
+    "line": "#493761",     # borders
+    "text1": "#F8F2FF",    # primary
+    "text2": "#D6C6E9",    # secondary
+    "text3": "#A68FBE",    # tertiary / hints
+    "accent": "#D9A7FF",   # lavender controls
+    "accent_hi": "#E9C7FF",
+    "accent_dim": "#483065",  # selection background
+    "accent2": "#79EBD8",  # mint progress accent
     "success": "#00E676",
     "warn": "#FFB300",
     "danger": "#FF5252",
-    "ink": "#0A0A0A",      # text on accent
+    "ink": "#190F2A",      # text on accent
 }
 
 FONTS = {
@@ -50,7 +45,7 @@ QLabel {{ background: transparent; }}
 
 /* ===== Títulos ===== */
 QLabel#display {{ font-family: {FONTS['display']}; font-weight: 800;
-    letter-spacing: 2px; color: {COLORS['accent']}; }}
+    color: {COLORS['accent']}; }}
 QLabel#title {{ font-size: 26px; font-weight: 700; color: {COLORS['text1']}; }}
 QLabel#subtitle {{ font-size: 14px; color: {COLORS['text2']}; }}
 QLabel#hint {{ font-size: 12px; color: {COLORS['text2']}; }}
@@ -58,29 +53,28 @@ QLabel#micro {{ font-size: 11px; color: {COLORS['text3']}; }}
 QLabel#mono {{ font-family: {FONTS['mono']}; font-size: 12px; color: {COLORS['text2']}; }}
 
 /* ===== Botones ===== */
-QPushButton {{ background: {COLORS['bg2']}; border: 1px solid {COLORS['line']};
-    border-radius: {RADIUS['md']}px; padding: 10px 22px; font-weight: 600;
+QPushButton {{ background: {COLORS['bg2']}; border: 4px solid transparent;
+    border-radius: {RADIUS['md']}px; padding: 6px 14px; font-weight: 600;
     color: {COLORS['text1']}; }}
 QPushButton:hover {{ background: {COLORS['bg3']}; border-color: {COLORS['accent']}; }}
-QPushButton:focus {{ border: 1px solid {COLORS['accent']}; outline: none; }}
 QPushButton:pressed {{ background: {COLORS['bg1']}; }}
 QPushButton:disabled {{ color: {COLORS['text3']}; background: {COLORS['bg1']};
     border-color: {COLORS['line']}; }}
 QPushButton#primary {{ background: {COLORS['accent']}; color: {COLORS['ink']};
-    border: 1px solid {COLORS['accent']}; }}
+    border: 4px solid transparent; }}
 QPushButton#primary:hover {{ background: {COLORS['accent_hi']};
     border-color: {COLORS['accent_hi']}; }}
 QPushButton#primary:disabled {{ background: {COLORS['bg2']}; color: {COLORS['text3']};
     border-color: {COLORS['line']}; }}
-QPushButton#danger {{ background: #2A1215; border: 1px solid #7A2020;
+QPushButton#danger {{ background: #2A1215; border: 4px solid transparent;
     color: #FF8A80; }}
 QPushButton#danger:hover {{ background: #3A1818; border-color: {COLORS['danger']}; }}
-QPushButton#ghost {{ background: transparent; border: 1px solid {COLORS['line']}; }}
-QPushButton#countCard {{ background: {COLORS['bg1']}; border: 2px solid {COLORS['line']};
+QPushButton#ghost {{ background: transparent; border: 4px solid transparent; }}
+QPushButton#countCard {{ background: {COLORS['bg1']}; border: 4px solid transparent;
     border-radius: {RADIUS['xl']}px; font-family: {FONTS['display']};
-    font-size: 42px; font-weight: 800; }}
+    font-size: 30px; font-weight: 800; }}
 QPushButton#countCard[checked="true"] {{ background: {COLORS['accent_dim']};
-    border: 2px solid {COLORS['accent']}; color: {COLORS['accent']}; }}
+    border: 4px solid {COLORS['accent']}; color: {COLORS['accent']}; }}
 
 /* ===== Tarjetas ===== */
 QFrame#card {{ background: {COLORS['bg1']}; border: 1px solid {COLORS['line']};
@@ -133,6 +127,19 @@ QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
 QLineEdit#search {{ border-radius: 10px; padding: 9px 12px; }}
 
 /* ===== Slider (comparativa) ===== */
+QPushButton[dragOver="true"] {{ background: {COLORS['accent_dim']}; }}
+QPushButton:focus, QPushButton#primary:focus, QPushButton#ghost:focus,
+QPushButton#danger:focus, QPushButton#countCard:focus,
+QPushButton#countCard[checked="true"]:focus,
+QLineEdit#search:focus, QListWidget:focus, QSlider:focus,
+QComboBox:focus, QCheckBox:focus, QDoubleSpinBox:focus {{
+    border: 4px solid #FFF2A8; outline: none;
+}}
+QPushButton#primary:focus {{ color: {COLORS['ink']}; }}
+QFrame#pausePanel {{ background: {COLORS['bg1']}; border: 2px solid {COLORS['accent']};
+    border-radius: {RADIUS['lg']}px; }}
+QPushButton#resumeButton {{ background: {COLORS['accent_dim']}; }}
+
 QSlider::groove:horizontal {{ height: 6px; background: {COLORS['bg2']};
     border-radius: 3px; }}
 QSlider::handle:horizontal {{ width: 16px; margin: -6px 0; border-radius: 8px;
@@ -151,7 +158,7 @@ QLabel#rating {{ font-family: {FONTS['display']}; font-size: 30px; font-weight: 
 QLabel#score {{ font-family: {FONTS['display']}; font-size: 72px; font-weight: 800;
     color: {COLORS['accent']}; }}
 QLabel#stars {{ font-size: 40px; color: #FFD700; }}
-QLabel#countdown {{ font-family: {FONTS['display']}; font-size: 120px;
+QLabel#countdown {{ font-family: {FONTS['display']}; font-size: 60px;
     font-weight: 800; color: {COLORS['accent']}; }}
 
 /* ===== StatusBar / dialogs ===== */
@@ -163,6 +170,19 @@ QSplitter::handle:vertical {{ height: 3px; }}
 QToolTip {{ background: {COLORS['bg2']}; color: {COLORS['text1']};
     border: 1px solid {COLORS['line']}; padding: 4px; }}
 """
+
+
+def stage_stylesheet(height: int) -> str:
+    body = ceil(height * 0.023)
+    title = ceil(height * 0.045)
+    sizes = {"11": body, "12": body, "14": body, "26": title,
+             "30": ceil(height * 0.033), "60": ceil(height * 0.084)}
+    stylesheet = re.sub(r"font-size: (11|12|14|26|30|60)px",
+                        lambda match: f"font-size: {sizes[match[1]]}px", APP_QSS)
+    return (stylesheet.replace("padding: 6px 14px",
+                               f"padding: {max(6, round(height * 0.008))}px {max(12, round(height * 0.017))}px")
+            .replace("4px solid #FFF2A8", f"{max(4, round(height * 0.004))}px solid #FFF2A8")
+            + f"QLabel#display {{ font-size:{title}px; }}")
 
 
 def load_fonts() -> None:

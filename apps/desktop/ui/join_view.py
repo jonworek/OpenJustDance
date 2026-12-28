@@ -6,27 +6,29 @@ import time
 from typing import Dict
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QProgressBar,
     QPushButton,
     QSizePolicy,
-    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
 from apps.desktop.i18n import normalize_lang, tr
+from apps.desktop.ui.camera_preview import CameraPreview
 from apps.desktop.ui.icons import set_button_icon
 from apps.desktop.ui.theme import COLORS
-from engine.pose_engine.detector import is_t_pose, t_pose_score
+from engine.pose_engine.detector import t_pose_score
 
 
 class JoinView(QWidget):
     join_finished = Signal(object)  # PlayerManager
     back_requested = Signal()
+    watch_requested = Signal()
     # internally needs shared and player_manager
     # Fast, tolerant T-pose: short hold + tolerated dropout so the
     # assignment is nearly instant without false positives from a stray frame.
@@ -46,31 +48,22 @@ class JoinView(QWidget):
 
         self.title_label = QLabel("")
         self.title_label.setObjectName("title")
-        self.title_label.setAlignment(Qt.AlignCenter)
         self.hint = QLabel("")
         self.hint.setWordWrap(True)
         self.hint.setObjectName("hint")
-        self.hint.setAlignment(Qt.AlignCenter)
 
-        self.camera_label = QLabel()
-        self.camera_label.setAlignment(Qt.AlignCenter)
-        self.camera_label.setMinimumSize(320, 240)
+        self._developer_mode = False
+        self.camera_label = CameraPreview()
+        self.camera_label.setMinimumSize(320, 220)
         self.camera_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.camera_label.setObjectName("video")
-        try:
-            from apps.desktop.ui.icons import pixmap as _pix
-
-            self._cam_placeholder = _pix("video", 48, COLORS["text2"])
-            self.camera_label.setPixmap(self._cam_placeholder)
-        except Exception:
-            pass
-
-        self.status_label = QLabel("")
-        self.status_label.setObjectName("mono")
-        self.status_label.setAlignment(Qt.AlignCenter)
+        self.status_label = QLabel(objectName="mono")
+        self.status_label.hide()
+        self.camera_warning = QLabel(objectName="warn")
+        self.camera_warning.setWordWrap(True)
+        self.camera_warning.hide()
 
         self.players_label = QLabel("")
-        self.players_label.setObjectName("subtitle")
+        self.players_label.setObjectName("display")
         self.players_label.setAlignment(Qt.AlignCenter)
 
         self.list_label = QLabel("")
@@ -102,46 +95,41 @@ class JoinView(QWidget):
         set_button_icon(self.start_btn, "play", 18, COLORS["ink"])
         self.start_btn.clicked.connect(self._start)
         self.start_btn.setEnabled(False)
+        self.just_watch_btn = QPushButton(objectName="justWatchButton")
+        self.just_watch_btn.clicked.connect(self.watch_requested)
 
         self.back_btn = QPushButton("")
         set_button_icon(self.back_btn, "arrow-left", 16)
         self.back_btn.clicked.connect(self.back_requested)
 
-        cam_pane = QWidget()
-        cam_layout = QVBoxLayout(cam_pane)
-        cam_layout.setContentsMargins(0, 0, 0, 0)
-        cam_layout.addWidget(self.camera_label, 1)
-        cam_pane.setMinimumWidth(320)
-
-        right = QVBoxLayout()
+        side_pane = QFrame(objectName="card")
+        right = QVBoxLayout(side_pane)
+        right.setContentsMargins(16, 16, 16, 16)
+        right.setSpacing(10)
         right.addWidget(self.players_label)
         right.addWidget(self.list_label)
         right.addWidget(self.tpose_label)
         right.addWidget(self.tpose_bar)
+        right.addWidget(self.camera_warning)
         right.addWidget(self.status_label)
-        right.addSpacing(10)
-        btn_row = QHBoxLayout()
-        btn_row.addWidget(self.add_btn)
-        btn_row.addWidget(self.remove_btn)
-        right.addLayout(btn_row)
         right.addStretch()
-        right.addWidget(self.start_btn, 0, Qt.AlignCenter)
-        right.addWidget(self.back_btn, 0, Qt.AlignCenter)
-        side_pane = QWidget()
-        side_pane.setLayout(right)
-        side_pane.setMinimumWidth(260)
+        right.addWidget(self.add_btn)
+        right.addWidget(self.remove_btn)
+        right.addSpacing(8)
+        right.addWidget(self.start_btn)
+        right.addWidget(self.just_watch_btn)
+        right.addWidget(self.back_btn)
 
-        splitter = QSplitter(Qt.Horizontal, self)
-        splitter.addWidget(cam_pane)
-        splitter.addWidget(side_pane)
-        splitter.setStretchFactor(0, 2)
-        splitter.setStretchFactor(1, 1)
+        content = QHBoxLayout()
+        content.setSpacing(14)
+        content.addWidget(self.camera_label, 7)
+        content.addWidget(side_pane, 3)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setContentsMargins(18, 14, 18, 18)
         lay.addWidget(self.title_label)
         lay.addWidget(self.hint)
-        lay.addWidget(splitter, 1)
+        lay.addLayout(content, 1)
         self.retranslate("en")
 
     def retranslate(self, lang: str | None = None) -> None:
@@ -154,6 +142,7 @@ class JoinView(QWidget):
         self.add_btn.setText(tr(code, "join.add"))
         self.add_btn.setToolTip(tr(code, "join.add_tooltip"))
         self.remove_btn.setText(tr(code, "join.remove"))
+        self.just_watch_btn.setText(tr(code, "stage.just_watch"))
         self.back_btn.setText(tr(code, "join.back"))
         self._update_labels()
 
@@ -165,6 +154,9 @@ class JoinView(QWidget):
         else:
             # reset players but keep the expectation
             self.player_manager.reset(clear_expected=False)
+        self.camera_warning.hide()
+        self.clear_camera()
+        self.tpose_label.clear()
         self._tpose_hold.clear()
         self.tpose_bar.setValue(0)
         self.tpose_bar.hide()
@@ -175,8 +167,16 @@ class JoinView(QWidget):
         self._timer.stop()
 
     def update_frame(self, qimg) -> None:
-        pix = QPixmap.fromImage(qimg).scaled(self.camera_label.size(), Qt.KeepAspectRatio, Qt.FastTransformation)
-        self.camera_label.setPixmap(pix)
+        self.camera_warning.hide()
+        self.camera_label.set_image(qimg)
+
+    def clear_camera(self):
+        self.camera_label.set_image(QImage())
+
+    def set_developer_mode(self, enabled):
+        self._developer_mode = enabled
+        self.status_label.setVisible(enabled)
+        self._update_labels()
 
     def update_stats(self, fps: float, brightness: float, backend: str) -> None:
         self.status_label.setText(
@@ -240,7 +240,7 @@ class JoinView(QWidget):
                     # immediate claim
                     p = self.player_manager.claim(tid)
                     if p:
-                        self.tpose_label.setText(tr(self._lang, "join.claimed", pid=p.player_id, tid=tid))
+                        self.tpose_label.setText(tr(self._lang, "join.claimed", pid=self.player_manager.num_players(), tid=tid))
                         claimed_any = True
                     self._tpose_hold.pop(tid, None)
                 else:
@@ -264,8 +264,7 @@ class JoinView(QWidget):
             self.tpose_bar.show()
         else:
             self.tpose_bar.hide()
-        if claimed_any or True:
-            self._update_labels()
+        self._update_labels()
         # drop holds for tracks that disappeared (beyond the tolerance)
         for tid in list(self._tpose_hold.keys()):
             if tid not in tracks:
@@ -276,7 +275,7 @@ class JoinView(QWidget):
     @staticmethod
     def _dot(ok: bool) -> str:
         color = COLORS["success"] if ok else COLORS["warn"]
-        return f'<span style="color:{color};font-size:16px;">●</span>'
+        return f'<span style="color:{color};">●</span>'
 
     def _plural(self, n: int) -> str:
         try:
@@ -292,6 +291,8 @@ class JoinView(QWidget):
             self.players_label.setText(tr(code, "join.players", n=n, exp=exp))
         else:
             self.players_label.setText(tr(code, "join.players", n=n, exp=4))
+        had_start = self.start_btn.hasFocus()
+        was_ready = self.start_btn.isEnabled()
         if n == 0:
             if exp is not None:
                 self.list_label.setText(tr(code, "join.no_players_exp", exp=exp))
@@ -303,9 +304,11 @@ class JoinView(QWidget):
                 self.start_btn.setText(tr(code, "join.start_add"))
         else:
             lines = []
-            for p in self.player_manager.players:
+            for number, p in enumerate(self.player_manager.players, start=1):
                 ok = p.state in ("ACTIVE", "READY")
-                lines.append(f"{self._dot(ok)} " + tr(code, "join.player_line", pid=p.player_id, tid=p.camera_track_id, state=p.state))
+                text = (tr(code, "join.player_line", pid=p.player_id, tid=p.camera_track_id, state=p.state)
+                        if self._developer_mode else tr(code, "stage.player", n=number))
+                lines.append(f"{self._dot(ok)} {text}")
             self.list_label.setText("<br>".join(lines))
             # only enable once the expectation is met
             can_start = self.player_manager.is_expected_fulfilled() if exp is not None else (n > 0)
@@ -317,7 +320,14 @@ class JoinView(QWidget):
                     self.start_btn.setText(tr(code, "join.start_missing", missing=exp - n, plural=self._plural(exp - n), n=n, exp=exp))
             else:
                 self.start_btn.setText(tr(code, "join.start_ready", n=n, plural=self._plural(n)))
+        had_edit = self.remove_btn.hasFocus() or self.add_btn.hasFocus()
         self.remove_btn.setEnabled(n > 0)
+        self.add_btn.setEnabled(exp is None or n < exp)
+        if self.isVisible():
+            if self.start_btn.isEnabled() and not was_ready:
+                self.start_btn.setFocus()
+            elif not self.start_btn.isEnabled() and (had_start or had_edit and n == 0):
+                self.just_watch_btn.setFocus()
         # block extra claims once the expectation is reached
         if exp is not None and n >= exp:
             self.tpose_label.setText(tr(code, "join.complete", n=n, exp=exp))
@@ -337,7 +347,7 @@ class JoinView(QWidget):
             if raw is not None and not raw.is_empty():
                 p = self.player_manager.claim(1)
                 if p:
-                    self.tpose_label.setText(tr(code, "join.manual_claim_mono", pid=p.player_id))
+                    self.tpose_label.setText(tr(code, "join.manual_claim_mono", pid=self.player_manager.num_players()))
                 self._update_labels()
                 return
             self.tpose_label.setText(tr(code, "join.no_tracks_center"))
@@ -350,7 +360,7 @@ class JoinView(QWidget):
             if self.player_manager.get_by_track(tid) is None:
                 p = self.player_manager.claim(tid)
                 if p:
-                    self.tpose_label.setText(tr(code, "join.manual_claim", pid=p.player_id, tid=tid))
+                    self.tpose_label.setText(tr(code, "join.manual_claim", pid=self.player_manager.num_players(), tid=tid))
                 break
         self._update_labels()
 

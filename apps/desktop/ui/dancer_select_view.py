@@ -14,16 +14,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
-    QGridLayout,
     QFrame,
 )
 
 from apps.desktop.i18n import normalize_lang, tr
 from apps.desktop.ui.icons import set_button_icon
-from apps.desktop.ui.responsive import FlowLayout, scrollable
+from apps.desktop.ui.stage_widgets import StageImage
 from apps.desktop.ui.theme import COLORS
 from engine.pose_engine.skeleton import POSE_CONNECTIONS, dancer_color_bgr
 
@@ -592,6 +590,7 @@ class DancerSelectView(QWidget):
         self.player_manager = player_manager
         self.song = None
         self._lang = "en"
+        self._developer_mode = False
         self._current_idx = 0  # index of the player currently choosing
 
         self.title = QLabel("")
@@ -603,15 +602,14 @@ class DancerSelectView(QWidget):
         self.hint.setAlignment(Qt.AlignCenter)
         self.hint.setWordWrap(True)
 
-        self.flow = FlowLayout(margin=4, hspacing=10, vspacing=10, center=True)
-        self.grid_widget = QWidget()
-        self.grid_widget.setLayout(self.flow)
-        grid_scroll = scrollable(self.grid_widget, self)
-        grid_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.grid = QHBoxLayout()
+        self.grid.setAlignment(Qt.AlignHCenter)
+        self.grid.setSpacing(10)
 
         self.status = QLabel("")
         self.status.setObjectName("hint")
         self.status.setAlignment(Qt.AlignCenter)
+        self.status.hide()
 
         self.summary = QLabel("")
         self.summary.setObjectName("ok")
@@ -631,9 +629,10 @@ class DancerSelectView(QWidget):
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 16)
+        lay.addStretch(1)
         lay.addWidget(self.title)
         lay.addWidget(self.hint)
-        lay.addWidget(grid_scroll, 1)
+        lay.addLayout(self.grid)
         lay.addWidget(self.status)
         lay.addWidget(self.summary)
         btn_row = QHBoxLayout()
@@ -643,9 +642,11 @@ class DancerSelectView(QWidget):
         btn_row.addWidget(self.confirm_btn)
         btn_row.addStretch()
         lay.addLayout(btn_row)
+        lay.addStretch(1)
 
         self._buttons: list[QPushButton] = []
         self._cards: list[QFrame] = []
+        self._previews = []
         self.retranslate("en")
 
     def retranslate(self, lang: str | None = None) -> None:
@@ -670,39 +671,39 @@ class DancerSelectView(QWidget):
     def begin(self, song) -> None:
         self.song = song
         self._current_idx = 0
+        self._advance()
         # when only 1 dancer with repeats allowed, auto-assign to all and skip? Still let them choose
         self._build_grid()
         self._refresh()
 
     def _build_grid(self) -> None:
-        # clear
-        self.flow.clear()
+        for card in self._cards:
+            self.grid.removeWidget(card)
+            card.hide()
+            card.deleteLater()
         self._buttons.clear()
         self._cards.clear()
+        self._previews.clear()
         n = self.song.num_dancers if self.song else 1
         try:
             vertical = _song_is_vertical(self.song)
         except Exception:
             vertical = False
-        card_w, card_h = (210, 310) if vertical else (210, 270)
-        img_w, img_h = (190, 240) if vertical else (190, 190)
+        self._portrait_cards = vertical
         for dancer_id in range(n):
             card = QFrame()
             card.setObjectName("card")
-            card.setMinimumSize(card_w, card_h)
             vbox = QVBoxLayout(card)
             vbox.setContentsMargins(8, 8, 8, 8)
             vbox.setSpacing(6)
-            img_label = QLabel()
-            img_label.setAlignment(Qt.AlignCenter)
-            img_label.setFixedSize(img_w, img_h)
-            img_label.setStyleSheet("background:#000; border-radius:8px;")
-            pix = dancer_card_pixmap(self.song, dancer_id, size=200)
-            if pix is not None and not pix.isNull():
-                img_label.setPixmap(pix.scaled(img_w, img_h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            else:
-                img_label.setText(f"D{dancer_id + 1}")
-                img_label.setStyleSheet("background:#000; border-radius:8px; font-size:48px; font-weight:800; color:#555;")
+            img_label = StageImage()
+            pix = dancer_card_pixmap(self.song, dancer_id, size=320)
+            if pix is None or pix.isNull():
+                from apps.desktop.ui.icons import pixmap
+
+                pix = pixmap("person-standing", 84, COLORS["accent"])
+            img_label.set_image(pix.toImage())
+            self._previews.append(img_label)
             btn = QPushButton(tr(self._lang, "dancer.card", n=dancer_id + 1))
             set_button_icon(btn, "person-standing", 16)
             btn.clicked.connect(lambda checked=False, did=dancer_id: self._pick(did))
@@ -710,13 +711,31 @@ class DancerSelectView(QWidget):
             vbox.addWidget(btn)
             self._buttons.append(btn)
             self._cards.append(card)
-            self.flow.addWidget(card)
+            self.grid.addWidget(card)
+        self._resize_previews()
         # centered grid hint
         try:
             plural = "es" if (self._lang == "es" and n != 1) else ("s" if self._lang != "es" and n != 1 else "")
         except Exception:
             plural = ""
         self.hint.setText(tr(self._lang, "dancer.hint", n=n, plural=plural))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._resize_previews()
+
+    def _resize_previews(self):
+        if not self._previews:
+            return
+        width = min(round(self.height() * 0.42), (self.width() - 54) // len(self._previews) - 32)
+        width = max(120, width)
+        height = round(width * 1.18) if self._portrait_cards else width
+        for preview in self._previews:
+            preview.setFixedSize(width, height)
+
+    def set_developer_mode(self, enabled):
+        self._developer_mode = enabled
+        self.status.setVisible(enabled)
 
     def _current_player(self):
         if not self.player_manager.players:
@@ -734,19 +753,23 @@ class DancerSelectView(QWidget):
             self.title.setText(tr(code, "dancer.ready_title"))
             self.status.setText(tr(code, "dancer.ready_status"))
             self.summary.setText(self._summary_text())
+            self.summary.show()
             self.confirm_btn.setEnabled(True)
             # disable dancer buttons but keep auto visible
             for b in self._buttons:
                 b.setEnabled(False)
             self.auto_btn.setEnabled(False)
+            if self.isVisible():
+                self.confirm_btn.setFocus()
             return
-        self.title.setText(tr(code, "dancer.pick_title", pid=p.player_id))
+        self.title.setText(tr(code, "dancer.pick_title", pid=self._current_idx + 1))
         try:
             n_dancers = self.song.num_dancers if self.song else 1
         except Exception:
             n_dancers = 1
         self.status.setText(tr(code, "dancer.pick_status", pid=p.player_id, tid=p.camera_track_id, n=n_dancers))
         self.summary.setText(self._summary_text())
+        self.summary.setVisible(any(p.reference_dancer_id is not None for p in self.player_manager.players))
         # allow confirm only when everyone is ready, but auto always available
         self.confirm_btn.setEnabled(self._all_assigned())
         self.auto_btn.setEnabled(True)
@@ -798,13 +821,11 @@ class DancerSelectView(QWidget):
             return ""
         code = self._lang
         lines = []
-        for p in self.player_manager.players:
+        for number, p in enumerate(self.player_manager.players, start=1):
             if p.reference_dancer_id is not None:
-                lines.append(tr(code, "dancer.summary_line", pid=p.player_id, tid=p.camera_track_id, did=p.reference_dancer_id + 1))
-            else:
-                who = tr(code, "dancer.pick_title", pid=p.player_id).split(" — ")[0]
-                lines.append(f"{who} (Track {p.camera_track_id}) → " + tr(code, "dancer.summary_none"))
-        return "\n".join(lines)
+                lines.append(tr(code, "dancer.summary_line", pid=number, tid=p.camera_track_id, did=p.reference_dancer_id + 1))
+
+        return "     •     ".join(lines)
 
     def _confirm(self) -> None:
         # validate everyone has a dancer

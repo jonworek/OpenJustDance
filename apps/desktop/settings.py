@@ -67,10 +67,9 @@ class Settings:
     difficulty: str = "medium"
     weights: dict = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
     songs_dir: str = ""
-    # Developer game mode view: when True the GameView keeps the legacy
-    # side-by-side camera layout; when False (default) the player camera
-    # is a small overlay at the bottom-left over a large reference video.
+    # Developer mode uses the stacked game view with diagnostics.
     developer_mode: bool = False
+    fullscreen: bool = False
 
     def thresholds(self) -> dict[str, float]:
         return {
@@ -125,7 +124,7 @@ class Settings:
             # Device: only auto/cuda/cpu, auto by default.
             dev = str(filtered.get("device", "auto") or "auto").strip().lower()
             filtered["device"] = dev if dev in ("auto", "cuda", "cpu") else "auto"
-            # Developer mode: strict bool, default False (PiP layout).
+            # Developer mode defaults to the normal stage.
             try:
                 filtered["developer_mode"] = bool(filtered.get("developer_mode", False))
             except Exception:

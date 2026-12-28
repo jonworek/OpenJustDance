@@ -6,9 +6,9 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QPixmap
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtGui import QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -29,36 +29,30 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QStackedWidget,
+    QStatusBar,
     QVBoxLayout,
     QWidget,
 )
 
-from engine.pose_engine import Pose
 from engine.pose_engine.hardware import gpu_summary
 from engine.score_engine import PoseComparator, Scorer
-from engine.timing_engine import SongSynchronizer
 from shared.dance_format import find_songs
 
 from apps.desktop import settings as app_settings
-from apps.desktop.controller import GameController
 from apps.desktop.i18n import count_labels as _count_labels
 from apps.desktop.i18n import normalize_lang, tr
 from apps.desktop.settings import Settings
 from apps.desktop.threads import CameraThread, SharedState
+from apps.desktop.ui.camera_preview import CameraPreview
+from apps.desktop.ui.game_view import GameView, format_time
+from apps.desktop.ui.result_view import ResultView
 from apps.desktop.ui.icons import set_button_icon
-from apps.desktop.ui.theme import APP_QSS, COLORS, load_fonts
-from apps.desktop.ui.widgets import RatingBadge, StatBox
+from apps.desktop.ui.navigation import Navigation
+from apps.desktop.ui.stage_widgets import StageImage
+from apps.desktop.ui.song_row import SongRow
+from apps.desktop.ui.theme import stage_stylesheet
+from apps.desktop.ui.theme import COLORS, load_fonts
 from engine.tracking.player_manager import PlayerManager
-
-# Global Neon Stage style (tokens in apps/desktop/ui/theme.py).
-APP_STYLE = APP_QSS
-
-
-def format_time(seconds: float) -> str:
-    seconds = max(0, int(seconds))
-    minutes, sec = divmod(seconds, 60)
-    return f"{minutes}:{sec:02d}"
-
 
 class _CameraScanWorker(QThread):
     """Background camera probe to avoid freezing the UI.
@@ -89,7 +83,7 @@ class MenuView(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._lang = "en"
-        logo = QLabel()
+        self.logo = logo = QLabel()
         logo.setAlignment(Qt.AlignCenter)
         title = QLabel()
         try:
@@ -99,8 +93,8 @@ class MenuView(QWidget):
             if _pm is None or _pm.isNull():
                 raise ValueError("brand logo not available")
             logo.setPixmap(_pm)
-            logo.setFixedWidth(500)
             logo.setScaledContents(True)
+            self._logo_aspect = _pm.width() / _pm.height()
             # The logo already includes the name: hide the text title.
             title.hide()
         except Exception:
@@ -113,7 +107,7 @@ class MenuView(QWidget):
             title.setText("OPEN JUST DANCE")
             title.setObjectName("display")
             title.setAlignment(Qt.AlignCenter)
-            title.setStyleSheet("font-size: 60px;")
+            title.setObjectName("title")
         self.subtitle = QLabel("Dance with your webcam. The AI scores you in real time.")
         self.subtitle.setObjectName("subtitle")
         self.subtitle.setAlignment(Qt.AlignCenter)
@@ -146,11 +140,25 @@ class MenuView(QWidget):
         layout.addWidget(title, 0, Qt.AlignCenter)
         layout.addWidget(self.subtitle)
         layout.addSpacing(24)
-        layout.addWidget(self.play, 0, Qt.AlignCenter)
-        layout.addWidget(self.settings_btn, 0, Qt.AlignCenter)
-        layout.addWidget(self.quit_btn, 0, Qt.AlignCenter)
+        actions = QFrame(objectName="card")
+        action_layout = QVBoxLayout(actions)
+        action_layout.setContentsMargins(20, 16, 20, 16)
+        action_layout.setSpacing(10)
+        for button in (self.play, self.settings_btn, self.quit_btn):
+            action_layout.addWidget(button)
+        layout.addWidget(actions, 0, Qt.AlignCenter)
         layout.addStretch(3)
         layout.addWidget(self.footer)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        h = self.height()
+        if hasattr(self, "_logo_aspect"):
+            width = round(h * 0.66)
+            self.logo.setFixedSize(width, round(width / self._logo_aspect))
+        for button in (self.play, self.settings_btn, self.quit_btn):
+            button.setMinimumWidth(round(h * 0.42))
+            button.setMinimumHeight(round(h * 0.068))
 
     def retranslate(self, lang: str | None = None) -> None:
         if lang is not None:
@@ -201,9 +209,11 @@ class SongSelectView(QWidget):
         self.count_label.setObjectName("micro")
 
         self.list_widget = QListWidget()
+        self.list_widget.setItemDelegate(SongRow(self.list_widget))
+        self._covers = {}
         self.list_widget.currentRowChanged.connect(self._on_select)
         self.list_widget.itemDoubleClicked.connect(lambda _: self._play())
-        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         try:
             from PySide6.QtWidgets import QAbstractItemView as _QAV
 
@@ -211,22 +221,13 @@ class SongSelectView(QWidget):
         except Exception:
             pass
 
-        self.cover = QLabel()
+        self.cover = StageImage()
         self.cover.setMinimumSize(180, 180)
         self.cover.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.cover.setAlignment(Qt.AlignCenter)
-        self.cover.setObjectName("coverArt")
-        self.cover.setStyleSheet(
-            f"background: {COLORS['bg2']}; border: 1px solid {COLORS['line']};"
-            " border-radius: 12px;"
-        )
-        try:
-            from apps.desktop.ui.icons import pixmap as _icon_pix
+        from apps.desktop.ui.icons import pixmap as _icon_pix
 
-            self._cover_placeholder = _icon_pix("music", 56, COLORS["text2"])
-            self.cover.setPixmap(self._cover_placeholder)
-        except Exception:
-            self.cover.setText(tr(getattr(self.settings, "language", "en"), "songs.sin_cover"))
+        self._cover_placeholder = _icon_pix("music", 72, COLORS["text2"])
+        self.cover.set_image(self._cover_placeholder.toImage())
 
         self.info = QLabel("")
         self.info.setObjectName("hint")
@@ -252,49 +253,18 @@ class SongSelectView(QWidget):
         self.back_btn = QPushButton("")
         set_button_icon(self.back_btn, "arrow-left", 16)
         self.back_btn.clicked.connect(self.back_requested)
-        # Clickable drag&drop area: opens the same dialog as Import video.
-        self.drop_zone = QFrame()
-        self.drop_zone.setObjectName("dropZone")
-        self.drop_zone.setMinimumHeight(150)
-        self.drop_zone.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.drop_zone.setCursor(Qt.PointingHandCursor)
-        self.drop_zone.setToolTip("")
-        drop_lay = QVBoxLayout(self.drop_zone)
-        drop_lay.setContentsMargins(12, 14, 12, 14)
-        drop_lay.setSpacing(6)
-        drop_lay.setAlignment(Qt.AlignCenter)
-        self.drop_icon = QLabel()
-        self.drop_icon.setAlignment(Qt.AlignCenter)
-        try:
-            from apps.desktop.ui.icons import pixmap as _icon_pix
-
-            self.drop_icon.setPixmap(_icon_pix("folder", 48, COLORS["text2"]))
-        except Exception:
-            self.drop_icon.setText("📁")
-        self.drop_title = QLabel("")
-        self.drop_title.setObjectName("hint")
-        self.drop_title.setAlignment(Qt.AlignCenter)
-        self.drop_title.setWordWrap(True)
-        drop_sub = QLabel("mp4 · mov · avi · mkv · webm")
-        drop_sub.setObjectName("micro")
-        drop_sub.setAlignment(Qt.AlignCenter)
-        # Children do not intercept clicks: the whole area opens the dialog.
-        for _w in (self.drop_icon, self.drop_title, drop_sub):
-            _w.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        drop_lay.addWidget(self.drop_icon, 0, Qt.AlignCenter)
-        drop_lay.addWidget(self.drop_title, 0, Qt.AlignCenter)
-        drop_lay.addWidget(drop_sub, 0, Qt.AlignCenter)
-        self.drop_zone.mousePressEvent = lambda _ev: self._import_video()
-
+        right_pane = QFrame(objectName="card")
         right = QVBoxLayout()
+        right.setContentsMargins(14, 14, 14, 14)
+        right.setSpacing(10)
         right.addWidget(self.cover, 1)
         right.addWidget(self.info)
-        right.addWidget(self.import_btn)
         right.addWidget(self.play_btn)
-        right.addLayout(edit_row)
+        library_tools = QHBoxLayout()
+        library_tools.addWidget(self.import_btn)
+        library_tools.addLayout(edit_row)
+        right.addLayout(library_tools)
         right.addWidget(self.back_btn)
-        right.addWidget(self.drop_zone)
-        right_pane = QWidget()
         right_pane.setLayout(right)
         right_pane.setMinimumWidth(240)
 
@@ -307,11 +277,11 @@ class SongSelectView(QWidget):
         left_pane.setLayout(left)
         left_pane.setMinimumWidth(280)
 
-        from PySide6.QtWidgets import QSplitter
 
         splitter = QSplitter(Qt.Horizontal, self)
         splitter.addWidget(left_pane)
         splitter.addWidget(right_pane)
+        splitter.setSizes([720, 520])
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         splitter.setCollapsible(0, False)
@@ -342,8 +312,6 @@ class SongSelectView(QWidget):
         self.delete_btn.setText(self._t("songs.delete"))
         self.delete_btn.setToolTip(self._t("songs.delete_tooltip"))
         self.back_btn.setText(self._t("songs.back"))
-        self.drop_zone.setToolTip(self._t("songs.drop_tooltip"))
-        self.drop_title.setText(self._t("songs.drop_title"))
         self._rebuild_list()
 
     @staticmethod
@@ -357,13 +325,17 @@ class SongSelectView(QWidget):
             return str(text or "").lower()
 
     def refresh(self) -> None:
+        previous = self._current_song()
         self.songs = find_songs(self.settings.resolve_songs_dir())
-        self._rebuild_list()
+        self._covers.clear()
+        if previous is not None and not any(song.path == previous.path for song in self.songs):
+            self.search_edit.clear()
+        self._rebuild_list(previous.path if previous is not None else None)
 
     def _on_search(self, _text: str = "") -> None:
         self._rebuild_list()
 
-    def _rebuild_list(self) -> None:
+    def _rebuild_list(self, preferred_path=None) -> None:
         """Rebuilds the list applying the search filter.
 
         Items store the Song in Qt.UserRole: selection/play/edit
@@ -371,6 +343,7 @@ class SongSelectView(QWidget):
         """
         query = self._norm(self.search_edit.text()) if hasattr(self, "search_edit") else ""
         if not self.songs:
+            self.cover.set_image(self._cover_placeholder.toImage())
             self.list_widget.clear()
             hint = QListWidgetItem(self._t("songs.no_songs"))
             hint.setFlags(hint.flags() & ~Qt.ItemIsSelectable)
@@ -391,6 +364,8 @@ class SongSelectView(QWidget):
                 suffix = self._t("songs.dancers_suffix", n=nd) if nd > 1 else ""
                 item = QListWidgetItem(f"{song.title} — {song.artist}{suffix}")
                 item.setData(Qt.UserRole, song)
+                item.setIcon(QIcon(self._cover_for(song)))
+                item.setToolTip(f"{song.title} — {song.artist}")
                 self.list_widget.addItem(item)
             if not shown:
                 empty = QListWidgetItem(self._t("songs.no_results", query=self.search_edit.text().strip()))
@@ -406,21 +381,26 @@ class SongSelectView(QWidget):
         if query:
             count_txt += self._t("songs.count_filter", query=self.search_edit.text().strip())
         self.count_label.setText(count_txt)
-        if shown:
+        if shown and not self._select_song_by_path(preferred_path):
             self.list_widget.setCurrentRow(0)
         # _on_select keeps info/buttons consistent in all cases
         self._on_select(self.list_widget.currentRow())
 
     def _set_song_buttons(self, enabled: bool) -> None:
+        was_focused = self.play_btn.hasFocus() or self.edit_btn.hasFocus() or self.delete_btn.hasFocus()
         self.play_btn.setEnabled(enabled)
         self.edit_btn.setEnabled(enabled)
         self.delete_btn.setEnabled(enabled)
+        if not enabled and was_focused:
+            self.import_btn.setFocus()
 
     def _on_select(self, _row: int = -1) -> None:
         item = self.list_widget.currentItem()
         song = item.data(Qt.UserRole) if item is not None else None
         if song is None:
             self._set_song_buttons(False)
+            self.info.setText(self._t("songs.select_hint"))
+            self.cover.set_image(self._cover_placeholder.toImage())
             return
         self._set_song_buttons(True)
         nd = getattr(song, "num_dancers", 1)
@@ -428,26 +408,30 @@ class SongSelectView(QWidget):
             dancers_txt = self._t("songs.info_dancers", n=nd)
         else:
             dancers_txt = ""
+        from html import escape
+
         self.info.setText(
             self._t(
                 "songs.info_line",
-                title=song.title,
-                artist=song.artist,
+                title=escape(song.title),
+                artist=escape(song.artist),
                 duration=format_time(song.duration),
-                fps=f"{song.fps:.0f}",
                 dancers=dancers_txt,
-                poses=len(song.poses),
             )
         )
-        cover_path = Path(song.path) / "cover.png"
-        if cover_path.exists():
-            side = max(180, min(self.cover.width(), self.cover.height()) or 220)
-            pix = QPixmap(str(cover_path)).scaled(
-                side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation
-            )
-            self.cover.setPixmap(pix)
-        else:
-            self.cover.setPixmap(getattr(self, "_cover_placeholder", QPixmap()))
+        self.cover.set_image(self._cover_for(song).toImage())
+
+    def _cover_for(self, song):
+        path = Path(song.path) / "cover.png"
+        if path not in self._covers:
+            reader = QImageReader(str(path))
+            size = reader.size()
+            if size.isValid():
+                size.scale(720, 720, Qt.KeepAspectRatio)
+                reader.setScaledSize(size)
+            image = reader.read()
+            self._covers[path] = QPixmap.fromImage(image) if not image.isNull() else self._cover_placeholder
+        return self._covers[path]
 
     def _play(self) -> None:
         song = self._current_song()
@@ -476,7 +460,7 @@ class SongSelectView(QWidget):
                 s = None
             if s is not None and str(getattr(s, "path", "")) == want:
                 self.list_widget.setCurrentRow(i)
-                return
+                return True
 
     def _edit_song(self) -> None:
         from PySide6.QtWidgets import QDialog, QDialogButtonBox
@@ -803,12 +787,9 @@ class SongSelectView(QWidget):
                 pass
 
     def _set_drop_highlight(self, on: bool) -> None:
-        zone = getattr(self, "drop_zone", None)
-        if zone is None:
-            return
-        zone.setProperty("dragOver", "true" if on else "false")
-        zone.style().unpolish(zone)
-        zone.style().polish(zone)
+        self.import_btn.setProperty("dragOver", on)
+        self.import_btn.style().unpolish(self.import_btn)
+        self.import_btn.style().polish(self.import_btn)
 
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
@@ -837,6 +818,7 @@ class SongSelectView(QWidget):
 class CalibrationView(QWidget):
     calibration_finished = Signal()
     restart_camera_requested = Signal()
+    back_requested = Signal()
 
     def __init__(self, shared: SharedState, parent=None) -> None:
         super().__init__(parent)
@@ -854,11 +836,15 @@ class CalibrationView(QWidget):
 
         self.title_label = QLabel(tr("en", "calib.title"))
         self.title_label.setObjectName("title")
-        self.camera_label = QLabel()
-        self.camera_label.setAlignment(Qt.AlignCenter)
-        self.camera_label.setMinimumSize(320, 240)
+        self._developer_mode = False
+        self.camera_label = CameraPreview()
+        self.camera_label.setMinimumSize(320, 220)
         self.camera_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.camera_label.setObjectName("video")
+        self.camera_warning = QLabel(objectName="warn")
+        self.camera_warning.setWordWrap(True)
+        self.camera_warning.hide()
+        self.instruction = QLabel(objectName="subtitle")
+        self.instruction.setWordWrap(True)
 
         self.status_label = QLabel("")
         self.status_label.setObjectName("mono")
@@ -869,8 +855,9 @@ class CalibrationView(QWidget):
 
         self.restart_btn = QPushButton("")
         set_button_icon(self.restart_btn, "rotate-ccw", 16)
-        self.restart_btn.setFixedWidth(220)
         self.restart_btn.clicked.connect(self.restart_camera_requested)
+        self.back_btn = QPushButton()
+        self.back_btn.clicked.connect(self.back_requested)
 
         self.steps = {
             "body": QLabel(""),
@@ -886,24 +873,30 @@ class CalibrationView(QWidget):
         self.countdown_label.setAlignment(Qt.AlignCenter)
         self.countdown_label.setObjectName("countdown")
 
-        left = QVBoxLayout()
-        left.addWidget(self.camera_label, 1)
-        left.addWidget(self.status_label)
-        left.addWidget(self.dark_warning)
-        steps_card = QFrame()
-        steps_card.setObjectName("card")
+        steps_card = QFrame(objectName="card")
         steps_layout = QVBoxLayout(steps_card)
+        steps_layout.setContentsMargins(18, 16, 18, 16)
+        steps_layout.addWidget(self.instruction)
+        steps_layout.addWidget(self.camera_warning)
+        steps_layout.addWidget(self.status_label)
+        steps_layout.addWidget(self.dark_warning)
         for lbl in self.steps.values():
             steps_layout.addWidget(lbl)
-        left.addWidget(steps_card)
-        left.addWidget(self.restart_btn, 0, Qt.AlignCenter)
+        steps_layout.addWidget(self.countdown_label)
+        steps_layout.addStretch()
+        steps_layout.addWidget(self.restart_btn)
+        steps_layout.addWidget(self.back_btn)
 
+        content = QHBoxLayout()
+        content.setSpacing(14)
+        content.addWidget(self.camera_label, 7)
+        content.addWidget(steps_card, 3)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 14, 18, 18)
         layout.addWidget(self.title_label)
-        layout.addLayout(left)
-        layout.addWidget(self.countdown_label, 0, Qt.AlignCenter)
-        layout.addStretch(1)
+        layout.addLayout(content, 1)
         self.retranslate("en")
+        self.set_developer_mode(False)
 
     def retranslate(self, lang: str | None = None) -> None:
         if lang is not None:
@@ -913,6 +906,8 @@ class CalibrationView(QWidget):
         self.status_label.setText(tr(code, "calib.connecting"))
         self.dark_warning.setText(tr(code, "calib.dark_warning"))
         self.restart_btn.setText(tr(code, "calib.restart"))
+        self.back_btn.setText(tr(code, "songs.back"))
+        self.instruction.setText(tr(code, "stage.calibration"))
         self.steps["body"].setText(tr(code, "calib.step_search"))
         self.steps["full"].setText(tr(code, "calib.step_full"))
         self.steps["light"].setText(tr(code, "calib.step_light"))
@@ -924,12 +919,29 @@ class CalibrationView(QWidget):
             tr(self._lang, "calib.status", fps=f"{fps:5.1f}", bright=f"{brightness:3.0f}", backend=backend)
         )
 
+    def set_developer_mode(self, enabled):
+        self._developer_mode = enabled
+        self.status_label.setVisible(enabled)
+        for label in self.steps.values():
+            label.setVisible(enabled)
+        if not enabled:
+            self.dark_warning.hide()
+
+    def stop(self):
+        self._check_timer.stop()
+        self._countdown_timer.stop()
+
     def begin(self) -> None:
+        self.stop()
+        self.camera_warning.hide()
+        self.clear_camera()
+        self.instruction.setText(tr(self._lang, "stage.calibration"))
         self._samples = []
         self._stable_since = None
         self._countdown_value = 0
         self.countdown_label.setText("")
         self._reset_steps()
+        self.countdown_label.hide()
         self._check_timer.start()
 
     def _reset_steps(self) -> None:
@@ -939,17 +951,15 @@ class CalibrationView(QWidget):
             lbl.style().polish(lbl)
 
     def update_frame(self, qimg) -> None:
-        # Integrated laptop cam: when the QImage arrives as uniform gray from manual exposure,
-        # the thread already reverts to auto; meanwhile do not freeze the UI.
-        try:
-            pix = QPixmap.fromImage(qimg).scaled(
-                self.camera_label.size(), Qt.KeepAspectRatio, Qt.FastTransformation
-            )
-            self.camera_label.setPixmap(pix)
-        except Exception:
-            pass
+        self.camera_warning.hide()
+        self.camera_label.set_image(qimg)
+
+    def clear_camera(self):
+        self.camera_label.set_image(QImage())
 
     def _set_step(self, key: str, ok: bool, text: str) -> None:
+        if not self._developer_mode:
+            return
         # SVG icon with color already applied: raw SVG uses currentColor and
         # Qt would paint it black in <img> (no contrast on dark background).
         try:
@@ -992,7 +1002,7 @@ class CalibrationView(QWidget):
 
         # Integrated laptop cams may show 1-2 gray frames at start; do not spam the warning.
         # Only show when persisting >1s gray? For now threshold 25 is only a visual hint.
-        self.dark_warning.setVisible(brightness < 25.0)
+        self.dark_warning.setVisible(self._developer_mode and brightness < 25.0)
 
         body_ok = not raw.is_empty()
         self._set_step("body", body_ok, tr(self._lang, "calib.step_body"))
@@ -1032,6 +1042,10 @@ class CalibrationView(QWidget):
 
         # Pose-only: do not gate on light when tracking is good (integrated laptop cam)
         calib_ok = all([body_ok, full_ok, stable_ok]) and (light_ok or not light_blocking)
+        if not self._developer_mode:
+            self.instruction.setText(tr(
+                self._lang, "stage.calibration_ready" if calib_ok else "stage.calibration"
+            ))
         if calib_ok:
             if self._stable_since is None:
                 self._stable_since = time.monotonic()
@@ -1042,6 +1056,7 @@ class CalibrationView(QWidget):
 
     def _start_countdown(self) -> None:
         self._check_timer.stop()
+        self.countdown_label.show()
         self._countdown_value = 4
         self._tick_countdown()
         self._countdown_timer.start(1000)
@@ -1050,841 +1065,11 @@ class CalibrationView(QWidget):
         self._countdown_value -= 1
         if self._countdown_value <= 0:
             self._countdown_timer.stop()
-            self.countdown_label.setText("")
+            self.countdown_label.hide()
             self.calibration_finished.emit()
             return
+        self.instruction.setText(tr(self._lang, "stage.calibration_start"))
         self.countdown_label.setText(str(self._countdown_value))
-
-
-class GameView(QWidget):
-    game_finished = Signal(object)  # {summary, recording, song}
-
-    def __init__(self, shared: SharedState, parent=None) -> None:
-        super().__init__(parent)
-        self.shared = shared
-        self.song = None
-        self._lang = "en"
-        self.controller = None
-        self.synchronizer = None
-        self.player = None
-        self.audio_output = None
-        self.video_sink = None
-        self.timer = QTimer(self)
-        self.timer.setInterval(50)
-        self.timer.timeout.connect(self._tick)
-        self.recording: list[dict] = []  # history for the result comparison
-        self._max_recording = 5000  # bound memory
-        self._ref_aspect: float | None = None  # reference video W/H
-        # --- robustness for long/heavy videos (e.g. 4K 235s): never block the UI ---
-        self._tick_busy = False  # reentrancy guard: ticks never pile up
-        self._finished = False  # idempotent _finish (error + EndOfMedia)
-        self._last_video_wall = 0.0  # last painted video frame (throttle)
-        self._last_cam_wall = 0.0  # last painted camera frame (throttle)
-        self._min_frame_interval = 0.066  # ~15 fps of painting is enough in game
-        self._last_ref_obj_id: int | None = None  # ref pose cache per FramePose
-        self._last_ref_pose = None
-        self._last_rec_t = -1.0  # last (decimated) recording
-        self._rec_interval = 0.10  # record at 10 Hz (comparison needs no 20 Hz)
-        self._last_pos_ms = -1  # stuck-player watchdog
-        self._last_advance_wall = 0.0
-        self._stall_warned = False
-
-        self.video_widget = QLabel()
-        self.video_widget.setMinimumSize(320, 240)
-        self.video_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.video_widget.setAlignment(Qt.AlignCenter)
-        self.video_widget.setObjectName("video")
-        self.camera_label = QLabel()
-        self.camera_label.setAlignment(Qt.AlignCenter)
-        self.camera_label.setMinimumSize(320, 240)
-        self.camera_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.camera_label.setObjectName("video")
-
-        self.time_label = QLabel("0:00 / 0:00")
-        self.time_label.setObjectName("mono")
-        self.time_label.setAlignment(Qt.AlignCenter)
-        self.progress = QProgressBar()
-        self.progress.setObjectName("spotlight")
-        self.progress.setTextVisible(False)
-
-        self.video_card = QFrame()
-        self.video_card.setObjectName("card")
-        vlayout = QVBoxLayout(self.video_card)
-        vlayout.addWidget(self.video_widget)
-
-        self.cam_container = QWidget()
-        self._cam_layout = QVBoxLayout(self.cam_container)
-        self._cam_layout.setContentsMargins(0, 0, 0, 0)
-        self._cam_layout.addWidget(self.camera_label)
-
-        bottom = QVBoxLayout()
-        bottom.addWidget(self.time_label)
-        bottom.addWidget(self.progress)
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(self.video_card, 2)
-        layout.addWidget(self.cam_container, 2)
-        layout.addLayout(bottom)
-
-        # PiP (picture-in-picture) game layout: large reference video with
-        # the player camera as a small overlay at the bottom-left.
-        # Developer mode keeps the legacy stacked layout.
-        self._developer_mode = False
-        self._pip_ratio = 0.25
-        self._pip_margin = 12
-        try:
-            self.video_card.installEventFilter(self)
-        except Exception:
-            pass
-        self.apply_layout_mode(False)
-
-    def apply_layout_mode(self, developer_mode: bool) -> None:
-        """Switches between legacy (True) and PiP (False) camera layouts."""
-        self._developer_mode = bool(developer_mode)
-        try:
-            if self._developer_mode:
-                self._layout_legacy()
-            else:
-                self._layout_pip()
-        except Exception as exc:
-            print(f"[gameView layout] {exc}")
-
-    def _layout_legacy(self) -> None:
-        """Legacy developer view: reference video + camera stacked."""
-        try:
-            self._cam_layout.removeWidget(self.camera_label)
-        except Exception:
-            pass
-        try:
-            self.camera_label.setParent(self.cam_container)
-        except Exception:
-            pass
-        if self._cam_layout.indexOf(self.camera_label) < 0:
-            self._cam_layout.addWidget(self.camera_label)
-        self.camera_label.setMinimumSize(320, 240)
-        self.camera_label.setMaximumSize(16777215, 16777215)
-        self.camera_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.camera_label.show()
-        try:
-            self.cam_container.show()
-        except Exception:
-            pass
-
-    def _layout_pip(self) -> None:
-        """Default game view: large reference + small camera overlay."""
-        try:
-            self._cam_layout.removeWidget(self.camera_label)
-        except Exception:
-            pass
-        try:
-            self.cam_container.hide()
-        except Exception:
-            pass
-        try:
-            self.camera_label.setParent(self.video_card)
-        except Exception:
-            pass
-        self.camera_label.setMinimumSize(160, 120)
-        self.camera_label.setMaximumSize(320, 240)
-        self.camera_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.camera_label.show()
-        try:
-            self.camera_label.raise_()
-        except Exception:
-            pass
-        self._position_pip()
-
-    def _position_pip(self) -> None:
-        """Places the camera overlay at the bottom-left of the video card."""
-        try:
-            stage = self.video_card
-            w = int(stage.width() * self._pip_ratio)
-            w = max(160, min(320, w))
-            h = max(120, min(240, int(w * 3 / 4)))
-            m = int(self._pip_margin)
-            x = m
-            y = max(m, stage.height() - h - m)
-            self.camera_label.setFixedSize(w, h)
-            self.camera_label.move(x, y)
-        except Exception:
-            pass
-
-    def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        try:
-            from PySide6.QtCore import QEvent as _QEvent
-
-            if obj is getattr(self, "video_card", None) and event.type() == _QEvent.Resize:
-                if not bool(getattr(self, "_developer_mode", False)):
-                    self._position_pip()
-        except Exception:
-            pass
-        try:
-            return super().eventFilter(obj, event)
-        except Exception:
-            return False
-
-    def begin(self, song, player_manager=None) -> None:
-        self.song = song
-        self.player_manager = player_manager
-        settings = Settings.load()
-        try:
-            self.apply_layout_mode(bool(getattr(settings, "developer_mode", False)))
-        except Exception:
-            pass
-        # multi mode when there is a player_manager with players
-        self.is_multi = bool(player_manager and getattr(player_manager, "players", []))
-        if self.is_multi:
-            # per-player synchronizers/controllers already come in player_manager, but build a local list
-            self.synchronizer = SongSynchronizer(song)
-            self.multi_controllers: dict[int, GameController] = {}
-            for p in player_manager.players:
-                if p.controller is None:
-                    p.controller = GameController(PoseComparator(weights=settings.weights, angle_weight=settings.angle_weight), Scorer(thresholds=settings.thresholds()))
-                self.multi_controllers[p.player_id] = p.controller
-                # ensure an assigned dancer
-                if p.reference_dancer_id is None:
-                    p.reference_dancer_id = 0
-            self.controller = None
-            # adapt UI for multi: show one row per player
-            self._setup_multi_ui()
-        else:
-            self.is_multi = False
-            self.controller = GameController(
-                PoseComparator(
-                    weights=settings.weights,
-                    angle_weight=settings.angle_weight,
-                ),
-                Scorer(thresholds=settings.thresholds()),
-            )
-            self.synchronizer = SongSynchronizer(song)
-        self.recording = []
-        # reset robustness state per match
-        self._tick_busy = False
-        self._finished = False
-        self._last_video_wall = 0.0
-        self._last_cam_wall = 0.0
-        self._last_ref_obj_id = None
-        self._last_ref_pose = None
-        self._last_rec_t = -1.0
-        self._last_pos_ms = -1
-        self._last_advance_wall = time.monotonic()
-        self._stall_warned = False
-        # Publish the reference video aspect: the camera thread
-        # pre-scales into comparison space before normalizing, so
-        # comparison works on vertical (9:16) against a horizontal camera.
-        # Without this, vertical gave error ~0.65 = permanent Miss.
-        try:
-            from shared.dance_format.loader import song_reference_aspect
-
-            self._ref_aspect = song_reference_aspect(song)
-        except Exception:
-            self._ref_aspect = None
-        try:
-            self.shared.set_reference_aspect(self._ref_aspect)
-        except Exception:
-            pass
-        self._setup_player(song)
-        self.timer.start()
-
-    def _setup_multi_ui(self) -> None:
-        # When already built, do not duplicate
-        if hasattr(self, "_multi_boxes_created") and self._multi_boxes_created:
-            return
-        # Create extra multi labels next to the compact top row
-        # Simplified: reuse the existing boxes but switch titles for multi
-        try:
-            self.multi_container = QFrame()
-            self.multi_container.setObjectName("card")
-            self.multi_layout = QVBoxLayout(self.multi_container)
-            self.player_rows: list[tuple] = []
-            for p in self.player_manager.players:
-                row = QHBoxLayout()
-                lbl = QLabel(tr(self._lang, "game.player_row", pid=p.player_id, tid=p.camera_track_id, did=(p.reference_dancer_id or 0) + 1))
-                lbl.setObjectName("mono")
-                score = StatBox(f"P{p.player_id}")
-                combo = StatBox(f"C{p.player_id}")
-                acc = StatBox(f"%{p.player_id}")
-                rating = RatingBadge()
-                row.addWidget(lbl)
-                row.addWidget(score)
-                row.addWidget(combo)
-                row.addWidget(acc)
-                row.addWidget(rating)
-                self.multi_layout.addLayout(row)
-                self.player_rows.append((p.player_id, score, combo, acc, rating))
-            # insert below the camera_label
-            # find layout; we have self already built; insert after
-            self.layout().addWidget(self.multi_container)
-            self._multi_boxes_created = True
-        except Exception as exc:
-            print(f"[gameView multi ui] {exc}")
-
-    def retranslate(self, lang: str | None = None) -> None:
-        if lang is not None:
-            self._lang = normalize_lang(lang)
-        # Refresh multi row labels when they already exist.
-        try:
-            rows = getattr(self, "player_rows", []) or []
-            pm = getattr(self, "player_manager", None)
-            if pm is not None:
-                for i, row in enumerate(rows):
-                    pid = row[0]
-                    try:
-                        p = pm.get_by_player(pid)
-                        if p is not None:
-                            # the QLabel is the first item of the row layout
-                            lay = self.multi_layout.itemAt(i)
-                            if lay is not None:
-                                item = lay.itemAt(0)
-                                w = item.widget() if item is not None else None
-                                if w is not None:
-                                    w.setText(tr(self._lang, "game.player_row", pid=p.player_id, tid=p.camera_track_id, did=(p.reference_dancer_id or 0) + 1))
-                    except Exception:
-                        pass
-        except Exception:
-            pass
-
-    def _setup_player(self, song) -> None:
-        self.player = QMediaPlayer(self)
-        self.audio_output = QAudioOutput(self)
-        self.audio_output.setVolume(1.0)
-        self.player.setAudioOutput(self.audio_output)
-        self.video_sink = QVideoSink(self)
-        self.player.setVideoSink(self.video_sink)
-        self.video_sink.videoFrameChanged.connect(self._on_video_frame)
-
-        song_dir = Path(song.path) if getattr(song, "path", None) else None
-        media = None
-        if song_dir:
-            cand = song_dir / "song.mp4"
-            if cand.exists():
-                media = cand
-            else:
-                cand2 = song_dir / "song.mp3"
-                if cand2.exists():
-                    media = cand2
-        if media is not None:
-            self.player.setSource(QUrl.fromLocalFile(str(media)))
-        else:
-            # no media: do not play, but keep the timer for tests
-            pass
-        self.player.positionChanged.connect(self._on_position)
-        self.player.mediaStatusChanged.connect(self._on_status)
-        self.player.errorOccurred.connect(self._on_player_error)
-        self.player.play()
-
-    def _on_video_frame(self, frame: QVideoFrame) -> None:
-        # Throttle BEFORE toImage(): decoding a 4K frame to QImage costs
-        # tens of ms; at 30 fps it would saturate the UI thread and the app "hangs".
-        # Painting at ~15 fps is indistinguishable in game and keeps the UI alive.
-        try:
-            now = time.monotonic()
-            if now - self._last_video_wall < self._min_frame_interval:
-                return
-            self._last_video_wall = now
-            qimg = frame.toImage()
-            if qimg.isNull():
-                return
-            target = self.video_widget.size()
-            if target.width() > 0 and target.height() > 0 and (
-                qimg.width() > target.width() or qimg.height() > target.height()
-            ):
-                # Scale the QImage (cheap) before converting to QPixmap:
-                # avoids an intermediate 3840x2160 pixmap (~33 MB).
-                qimg = qimg.scaled(target, Qt.KeepAspectRatio, Qt.FastTransformation)
-            self.video_widget.setPixmap(QPixmap.fromImage(qimg))
-        except Exception as exc:
-            print(f"[video] frame skip: {exc}")
-
-    def update_frame(self, qimg) -> None:
-        # Same throttle for the camera: the thread may emit faster than
-        # the UI can paint (especially with YOLO + per-frame overlay).
-        try:
-            if qimg is None or qimg.isNull():
-                return
-            now = time.monotonic()
-            if now - self._last_cam_wall < self._min_frame_interval:
-                return
-            self._last_cam_wall = now
-            target = self.camera_label.size()
-            if target.width() > 0 and target.height() > 0 and (
-                qimg.width() > target.width() or qimg.height() > target.height()
-            ):
-                qimg = qimg.scaled(target, Qt.KeepAspectRatio, Qt.FastTransformation)
-            self.camera_label.setPixmap(QPixmap.fromImage(qimg))
-        except Exception:
-            pass
-
-    def _on_position(self, position_ms: int) -> None:
-        try:
-            if self.player is None:
-                return
-            duration = self.player.duration()
-        except Exception:
-            return
-        if duration > 0:
-            self.time_label.setText(
-                f"{format_time(position_ms / 1000)} / {format_time(duration / 1000)}"
-            )
-            self.progress.setValue(int(100 * position_ms / duration))
-
-    def _on_status(self, status) -> None:
-        if status == QMediaPlayer.MediaStatus.EndOfMedia:
-            self._finish()
-
-    def _on_player_error(self, error, error_string: str) -> None:
-        # Previously it only printed and the game hung on a broken video.
-        # Now: visible warning + clean close with partial results.
-        if error == QMediaPlayer.Error.NoError:
-            return
-        print(f"[video] error: {error_string}")
-        try:
-            from PySide6.QtCore import QTimer as _QTimer
-
-            def _show() -> None:
-                try:
-                    QMessageBox.warning(
-                        self,
-                        tr(self._lang, "game.video_error_title"),
-                        tr(self._lang, "game.video_error_msg", err=error_string),
-                    )
-                except Exception:
-                    pass
-                self._finish()
-            _QTimer.singleShot(0, _show)
-        except Exception:
-            try:
-                self._finish()
-            except Exception:
-                pass
-
-    def _tick(self) -> None:
-        if self.player is None or self.synchronizer is None:
-            return
-        if self._tick_busy:
-            # The previous tick is still processing (heavy video): skip instead of piling up.
-            return
-        self._tick_busy = True
-        try:
-            try:
-                pos_ms = int(self.player.position())
-            except Exception:
-                return
-            t = pos_ms / 1000.0
-            self._watchdog_player(pos_ms)
-            if getattr(self, "is_multi", False) and getattr(self, "player_manager", None):
-                self._tick_multi(t)
-                return
-            pose, raw, _ts, _brightness = self.shared.snapshot()
-            ref = self.synchronizer.pose_at(t)
-            # Cache per FramePose: pose_at returns the same object while t
-            # falls in its interval; avoids Pose.from_dict + flip on every tick.
-            if ref is None:
-                ref_pose = None
-            elif id(ref) == self._last_ref_obj_id:
-                ref_pose = self._last_ref_pose
-            else:
-                ref_pose = Pose.from_dict(ref.joints) if ref else None
-                ref_pose = self._ensure_y_up(ref_pose)
-                self._last_ref_obj_id = id(ref)
-                self._last_ref_pose = ref_pose
-            # ref_raw_pose is unused in game and comparison (the
-            # comparison re-reads the reference from song): do not build it.
-            pose = self._ensure_y_up(pose)
-            result = self.controller.evaluate(pose, ref_pose)
-
-            # Decimated 10 Hz recording, minimal: the comparison only uses
-            # player+rating (it re-reads the reference from song). Saving
-            # duplicated raw/ref per tick was the biggest memory/GC churn
-            # on long songs (5000 entries x 4 pose dicts).
-            try:
-                # -1e-6: 0.3-0.2 gives 0.0999... in float and would skip 1 of every ~10
-                if (t - self._last_rec_t) >= self._rec_interval - 1e-6 and len(self.recording) < self._max_recording:
-                    self._last_rec_t = t
-                    entry = {
-                        "time": float(t),
-                        "player": pose.to_dict() if pose and not pose.is_empty() else None,
-                        "rating": result.get("rating", "—"),
-                        "neutral": bool(result.get("neutral", False)),
-                        "error": result.get("error"),
-                        "tracking": bool(result.get("tracking", False)),
-                    }
-                    self.recording.append(entry)
-            except Exception:
-                pass
-            # No live stats row (combo/accuracy/rating): the controller
-            # keeps accumulating for the results screen.
-        finally:
-            self._tick_busy = False
-
-    @staticmethod
-    def _ensure_y_up(p: Pose | None) -> Pose | None:
-        # Orientation fix: the old reference pose (song.json)
-        # may have negative Y up (head y = -3) while the
-        # current BodyNormalizer gives positive Y up (head y = +3).
-        if p is None or p.is_empty():
-            return p
-        from engine.pose_engine.skeleton import Joint as _Joint
-
-        head = p.get("head")
-        lh = p.get("left_hip")
-        rh = p.get("right_hip")
-        if head is None:
-            head = p.get("left_shoulder") or p.get("right_shoulder")
-        hip_y = None
-        if lh and rh:
-            hip_y = (lh.y + rh.y) / 2.0
-        elif lh:
-            hip_y = lh.y
-        elif rh:
-            hip_y = rh.y
-        if head is None or hip_y is None:
-            return p
-        if head.y < hip_y:  # negative Y up -> flip
-            return Pose(joints={name: _Joint(x=j.x, y=-j.y, z=j.z, visibility=j.visibility) for name, j in p.joints.items()})
-        return p
-
-    def _watchdog_player(self, pos_ms: int) -> None:
-        # When the player stops advancing (codec stuck on heavy 4K),
-        # the app previously looked hung with no message. Now it warns once and
-        # offers to finish with partial results instead of hanging.
-        try:
-            if pos_ms != self._last_pos_ms:
-                self._last_pos_ms = pos_ms
-                self._last_advance_wall = time.monotonic()
-                return
-            try:
-                duration = int(self.player.duration())
-            except Exception:
-                return
-            if duration <= 0 or pos_ms >= duration - 500:
-                return  # at the end not advancing is normal
-            try:
-                from PySide6.QtMultimedia import QMediaPlayer as _QMP
-
-                if self.player.playbackState() != _QMP.PlaybackState.PlayingState:
-                    return  # paused by the user: not a stall
-            except Exception:
-                pass  # test players without playbackState: keep watching
-            if time.monotonic() - self._last_advance_wall < 5.0:
-                return
-            if self._stall_warned:
-                return
-            self._stall_warned = True
-            print(f"[video] stall: sin avance {pos_ms}/{duration} ms")
-            from PySide6.QtCore import QTimer as _QTimer
-
-            def _ask() -> None:
-                try:
-                    ans = QMessageBox.warning(
-                        self,
-                        tr(self._lang, "game.stall_title"),
-                        tr(self._lang, "game.stall_msg"),
-                        QMessageBox.Ok | QMessageBox.Close,
-                        QMessageBox.Ok,
-                    )
-                    if ans == QMessageBox.Close:
-                        self._finish()
-                    else:
-                        self._last_advance_wall = time.monotonic()
-                        self._stall_warned = False
-                except Exception:
-                    pass
-            _QTimer.singleShot(0, _ask)
-        except Exception:
-            pass
-
-    def _tick_multi(self, t: float) -> None:
-        tracks, _, _ = self.shared.snapshot_multi()
-        # mark LOST/ACTIVE without reassigning (§9)
-        self.player_manager.update_tracks(list(tracks.keys()))
-        # update rows
-        for row in getattr(self, "player_rows", []):
-            pid, score_box, combo_box, acc_box, badge = row
-            p = self.player_manager.get_by_player(pid)
-            if p is None:
-                continue
-            tp = tracks.get(p.camera_track_id) if p.camera_track_id else None
-            if p.state == "LOST" or tp is None:
-                badge.set_rating("LOST")
-                acc_box.set_value("—")
-                # update label
-                continue
-            dancer_id = p.reference_dancer_id if p.reference_dancer_id is not None else 0
-            frame = self.synchronizer.frame_at(t)
-            dpose = frame.get_dancer(dancer_id) if frame else None
-            ref_joints = dpose.joints if dpose else {}
-            ref_pose = Pose.from_dict(ref_joints) if ref_joints else None
-            player_pose = self._ensure_y_up(tp.norm_pose) if tp and tp.norm_pose else None
-            ref_pose = self._ensure_y_up(ref_pose)
-            ctrl = self.multi_controllers.get(pid)
-            if ctrl is None:
-                continue
-            result = ctrl.evaluate(player_pose, ref_pose)
-            if result.get("neutral"):
-                badge.set_rating("—")
-                continue
-            score_box.set_value(str(result["score"]))
-            combo_box.set_value(str(result["combo"]))
-            acc_box.set_value(f"{result['frame_score']:.0f}%")
-            badge.set_rating(result["rating"])
-            # decimated record by first player (the comparison re-reads the
-            # reference from song: do not duplicate raw/ref here either).
-            try:
-                if (pid == self.player_manager.players[0].player_id
-                        and (t - self._last_rec_t) >= self._rec_interval - 1e-6
-                        and len(self.recording) < self._max_recording):
-                    self._last_rec_t = t
-                    entry = {"time": float(t), "player": player_pose.to_dict() if player_pose and not player_pose.is_empty() else None,
-                             "rating": result.get("rating","—"),
-                             "neutral": bool(result.get("neutral",False)), "error": result.get("error"), "tracking": bool(result.get("tracking",False)), "player_id": pid,
-                             "dancer_id": int(dancer_id)}
-                    self.recording.append(entry)
-            except Exception:
-                pass
-        # single global mirror in multi mode: do not update single boxes
-
-    def _finish(self) -> None:
-        # Idempotent: video error + EndOfMedia may arrive together; the
-        # second _finish previously re-emitted results and re-navigated.
-        if self._finished:
-            return
-        self._finished = True
-        try:
-            self.timer.stop()
-        except Exception:
-            pass
-        try:
-            if self.player is not None:
-                self.player.stop()
-        except Exception:
-            pass
-        if getattr(self, "is_multi", False):
-            summaries = {}
-            for p in self.player_manager.players:
-                ctrl = self.multi_controllers.get(p.player_id)
-                if ctrl:
-                    summaries[p.player_id] = ctrl.summary()
-            # aggregate for the primary payload (first player)
-            first = self.player_manager.players[0].player_id if self.player_manager.players else None
-            summary = summaries.get(first, {"score":0,"max_combo":0,"frames":0,"accuracy":0,"rating_counts":{"Perfect":0,"Great":0,"Good":0,"Ok":0,"Miss":0}}) if first else {"score":0,"max_combo":0,"frames":0,"accuracy":0,"rating_counts":{"Perfect":0,"Great":0,"Good":0,"Miss":0}}
-            summary["multi"] = summaries
-            payload = {"summary": summary, "recording": list(self.recording), "song": self.song, "player_manager": self.player_manager.to_list()}
-            self.game_finished.emit(payload)
-            return
-        summary = self.controller.summary()
-        payload = {"summary": summary, "recording": list(self.recording), "song": self.song}
-        self.game_finished.emit(payload)
-
-
-class ResultView(QWidget):
-    menu_requested = Signal()
-    replay_requested = Signal()
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self._lang = "en"
-        self._last_payload = None
-        self.title_label = QLabel(tr("en", "result.title"))
-        self.title_label.setObjectName("title")
-        self.title_label.setAlignment(Qt.AlignCenter)
-
-        self.score_label = QLabel("0")
-        self.score_label.setObjectName("score")
-        self.score_label.setAlignment(Qt.AlignCenter)
-
-        stars_row = QHBoxLayout()
-        stars_row.addStretch()
-        self._star_labels: list[QLabel] = []
-        for _ in range(5):
-            s = QLabel()
-            s.setAlignment(Qt.AlignCenter)
-            s.setFixedSize(40, 40)
-            self._star_labels.append(s)
-            stars_row.addWidget(s)
-        stars_row.addStretch()
-        self._set_stars(0)
-
-        self.details = QLabel("")
-        self.details.setObjectName("hint")
-        self.details.setAlignment(Qt.AlignCenter)
-
-        # Pose comparison (new)
-        from apps.desktop.ui.comparison import PoseComparisonWidget
-
-        self.comparison = PoseComparisonWidget(language="en")
-        self.comparison.setVisible(False)
-        comp_card = QFrame()
-        comp_card.setObjectName("card")
-        comp_layout = QVBoxLayout(comp_card)
-        self.comp_title = QLabel(tr("en", "result.compare_title"))
-        self.comp_title.setObjectName("subtitle")
-        self.comp_title.setAlignment(Qt.AlignCenter)
-        self.comp_hint = QLabel(tr("en", "result.compare_hint"))
-        self.comp_hint.setWordWrap(True)
-        self.comp_hint.setObjectName("micro")
-        self.comp_hint.setAlignment(Qt.AlignCenter)
-        comp_layout.addWidget(self.comp_title)
-        comp_layout.addWidget(self.comp_hint)
-        comp_layout.addWidget(self.comparison, 1)
-
-        self.replay_btn = QPushButton(tr("en", "result.replay"))
-        self.replay_btn.setObjectName("primary")
-        set_button_icon(self.replay_btn, "play", 18, COLORS["ink"])
-        self.replay_btn.clicked.connect(self.replay_requested)
-        self.menu_btn = QPushButton(tr("en", "result.menu"))
-        set_button_icon(self.menu_btn, "arrow-left", 16)
-        self.menu_btn.clicked.connect(self.menu_requested)
-
-        body = QWidget()
-        layout = QVBoxLayout(body)
-        layout.addWidget(self.title_label)
-        layout.addSpacing(8)
-        layout.addWidget(self.score_label)
-        layout.addLayout(stars_row)
-        layout.addWidget(self.details)
-        layout.addWidget(comp_card, 3)
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        btn_row.addWidget(self.replay_btn)
-        btn_row.addWidget(self.menu_btn)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
-        layout.addSpacing(8)
-
-        from apps.desktop.ui.responsive import scrollable as _scrollable
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(_scrollable(body, self))
-
-    def retranslate(self, lang: str | None = None) -> None:
-        if lang is not None:
-            self._lang = normalize_lang(lang)
-        code = self._lang
-        self.title_label.setText(tr(code, "result.title"))
-        self.comp_title.setText(tr(code, "result.compare_title"))
-        self.comp_hint.setText(tr(code, "result.compare_hint"))
-        self.replay_btn.setText(tr(code, "result.replay"))
-        self.menu_btn.setText(tr(code, "result.menu"))
-        try:
-            self.comparison.retranslate(code)
-        except Exception:
-            pass
-        if self._last_payload is not None:
-            try:
-                self.show_summary(self._last_payload)
-            except Exception:
-                pass
-
-    def _set_stars(self, n: int) -> None:
-        try:
-            from apps.desktop.ui.icons import pixmap as _icon_pix
-        except Exception:
-            _icon_pix = None
-        for i, lbl in enumerate(self._star_labels):
-            on = i < max(0, min(5, int(n)))
-            if _icon_pix is None:
-                lbl.setText("★" if on else "☆")
-                continue
-            # All filled: earned in gold, pending in dim gray.
-            lbl.setPixmap(_icon_pix("star-filled", 32, "#FFD700" if on else COLORS["text3"]))
-
-    @staticmethod
-    def _stars(accuracy: float) -> int:
-        acc = max(0.0, min(100.0, accuracy))
-        if acc >= 80:
-            return 5
-        if acc >= 60:
-            return 4
-        if acc >= 40:
-            return 3
-        if acc >= 20:
-            return 2
-        return 1
-
-    def show_summary(self, summary: dict) -> None:
-        try:
-            self._last_payload = summary
-        except Exception:
-            pass
-        recording = None
-        song = None
-        payload_summary = summary
-        multi = None
-        if isinstance(summary, dict) and "summary" in summary and "recording" in summary:
-            payload_summary = summary["summary"]
-            recording = summary.get("recording")
-            song = summary.get("song")
-            multi = payload_summary.get("multi") if isinstance(payload_summary, dict) else None
-        counts = payload_summary.get("rating_counts", {"Perfect":0,"Great":0,"Good":0,"Ok":0,"Miss":0})
-        # PLAYER -> followed Dancer mapping (comes in the game payload).
-        dancer_of: dict = {}
-        try:
-            for pent in (summary.get("player_manager") or []):
-                dancer_of[int(pent.get("playerId"))] = pent.get("referenceDancerId")
-        except Exception:
-            dancer_of = {}
-        code = self._lang
-        if multi and isinstance(multi, dict):
-            lines = []
-            for pid, s in sorted(multi.items()):
-                c = s.get("rating_counts", counts)
-                _did = dancer_of.get(pid)
-                _dtag = tr(code, "result.player_dtag", did=_did + 1) if isinstance(_did, int) else ""
-                try:
-                    acc = float(s.get('accuracy', 0))
-                except Exception:
-                    acc = 0
-                lines.append(tr(code, "result.player_line", pid=pid, dtag=_dtag, score=s.get('score',0), combo=s.get('max_combo',0), acc=f"{acc:.1f}", p=c.get('Perfect',0), g=c.get('Great',0), go=c.get('Good',0), o=c.get('Ok',0), m=c.get('Miss',0)))
-            try:
-                first_pid = list(multi.keys())[0]
-            except Exception:
-                first_pid = 0
-            try:
-                acc0 = float(payload_summary.get('accuracy',0))
-            except Exception:
-                acc0 = 0
-            detail = "\n".join(lines) + "\n\n" + tr(code, "result.total_line", pid=first_pid, combo=payload_summary.get('max_combo',0), acc=f"{acc0:.1f}")
-        else:
-            try:
-                acc = float(payload_summary.get('accuracy',0))
-            except Exception:
-                acc = 0
-            detail = (
-                tr(code, "result.combo_max", combo=payload_summary.get('max_combo',0)) + "\n"
-                + tr(code, "result.accuracy", acc=f"{acc:.1f}") + "\n"
-                + tr(code, "result.counts", p=counts.get('Perfect',0), g=counts.get('Great',0), go=counts.get('Good',0), o=counts.get('Ok',0), m=counts.get('Miss',0))
-            )
-        stars = self._stars(float(payload_summary.get("accuracy",0)))
-        self.score_label.setText(str(payload_summary.get("score",0)))
-        self._set_stars(stars)
-        self.details.setText(detail)
-
-        # update the comparison with the dancer followed by the first player
-        # (previously it always showed Dancer 1 even when another was chosen).
-        try:
-            if recording is not None and song is not None:
-                _did = 0
-                try:
-                    if dancer_of:
-                        _v = list(dancer_of.values())[0]
-                        _did = int(_v) if _v is not None else 0
-                    elif recording and isinstance(recording[0], dict) and recording[0].get("dancer_id") is not None:
-                        _did = int(recording[0]["dancer_id"])
-                except Exception:
-                    _did = 0
-                self.comparison.set_data(song, recording, dancer_id=_did)
-                self.comparison.setVisible(True)
-            elif recording is not None:
-                # when recording arrives without song, try hiding
-                self.comparison.setVisible(False)
-            else:
-                # no recording data (old tests) -> hide comparison
-                self.comparison.setVisible(False)
-        except Exception as exc:
-            print(f"[result] comparativa error: {exc}")
-            self.comparison.setVisible(False)
 
 
 class SettingsView(QWidget):
@@ -1976,10 +1161,15 @@ class SettingsView(QWidget):
         self.dev_mode.setChecked(bool(getattr(settings, "developer_mode", False)))
         self.lbl_dev_mode = QLabel("")
         form.addRow(self.lbl_dev_mode, self.dev_mode)
+        self.fullscreen = QCheckBox()
+        self.lbl_fullscreen = QLabel()
+        form.addRow(self.lbl_fullscreen, self.fullscreen)
+        self._form = form
+        self.dev_mode.toggled.connect(self._show_diagnostics)
 
         self._on_difficulty()
 
-        self.gpu_label = QLabel(gpu_summary())
+        self.gpu_label = QLabel()
         self.gpu_label.setObjectName("micro")
         self.gpu_label.setWordWrap(True)
         self.lbl_hardware = QLabel("")
@@ -2101,6 +1291,7 @@ class SettingsView(QWidget):
         self.lbl_angle.setText(tr(code, "settings.angle"))
         self.lbl_smooth.setText(tr(code, "settings.smooth"))
         self.lbl_dev_mode.setText(tr(code, "settings.dev_mode"))
+        self.lbl_fullscreen.setText(tr(code, "settings.fullscreen"))
         try:
             self.dev_mode.setToolTip(tr(code, "settings.dev_mode_hint"))
             self.lbl_dev_mode.setToolTip(tr(code, "settings.dev_mode_hint"))
@@ -2109,6 +1300,12 @@ class SettingsView(QWidget):
         self.lbl_hardware.setText(tr(code, "settings.hardware"))
         self.save_btn.setText(tr(code, "settings.save"))
         self.back_btn.setText(tr(code, "settings.back"))
+
+    def _show_diagnostics(self, enabled):
+        for field in (self.backend, self.device, self.gpu_label, self.smooth_alpha):
+            self._form.setRowVisible(field, enabled)
+        if enabled:
+            self.gpu_label.setText(gpu_summary())
 
     def sync_from_settings(self) -> None:
         """Refreshes field values from self.settings (when returning to Settings)."""
@@ -2148,10 +1345,6 @@ class SettingsView(QWidget):
         except Exception:
             pass
         try:
-            self.gpu_label.setText(gpu_summary())
-        except Exception:
-            pass
-        try:
             idx = self.language.findData(normalize_lang(getattr(s, "language", "en")))
             self.language.setCurrentIndex(max(0, idx))
         except Exception:
@@ -2162,12 +1355,14 @@ class SettingsView(QWidget):
         except Exception:
             pass
         self._on_difficulty()
+        self.fullscreen.setChecked(s.fullscreen)
         try:
             self.smooth_alpha.setValue(float(s.smooth_alpha))
         except Exception:
             pass
         try:
             self.dev_mode.setChecked(bool(getattr(s, "developer_mode", False)))
+            self._show_diagnostics(self.dev_mode.isChecked())
         except Exception:
             pass
 
@@ -2306,6 +1501,7 @@ class SettingsView(QWidget):
         s.mirror = self.mirror.currentData()
         s.backend = self.backend.currentData()
         s.device = self.device.currentData() or "auto"
+        s.fullscreen = self.fullscreen.isChecked()
         try:
             s.language = normalize_lang(self.language.currentData())
         except Exception:
@@ -2351,7 +1547,8 @@ class MainWindow(QMainWindow):
         self.resize(1280, 800)
         self.setMinimumSize(900, 600)
         load_fonts()
-        self.setStyleSheet(APP_STYLE)
+        self._styled_height = 0
+        self._resize_theme()
 
         # lazy import to avoid a cycle
         from apps.desktop.ui.join_view import JoinView
@@ -2362,6 +1559,7 @@ class MainWindow(QMainWindow):
         self.player_count_view = PlayerCountView(self)
         self.calibration_view = CalibrationView(self.shared, self)
         self.game_view = GameView(self.shared, self)
+        self.game_view.settings = self.settings
         self.stack = QStackedWidget()
         self.menu_view = MenuView(self)
         self.song_view = SongSelectView(self.settings, self)
@@ -2391,19 +1589,137 @@ class MainWindow(QMainWindow):
         self.player_count_view.back_requested.connect(self._go_songs)
         self.join_view.join_finished.connect(self._on_join_finished)
         self.join_view.back_requested.connect(self._go_player_count_back)
+        self.join_view.watch_requested.connect(self._start_watching)
         self.dancer_view.finished.connect(self._on_dancer_finished)
         self.dancer_view.back_requested.connect(self._go_lobby)
         self.calibration_view.calibration_finished.connect(self._start_game)
         self.calibration_view.restart_camera_requested.connect(self.restart_camera)
+        self.calibration_view.back_requested.connect(self._back_from_calibration)
         self.game_view.game_finished.connect(self._show_results)
+        self.game_view.song_quit.connect(self._go_songs)
+        self.game_view.watching_finished.connect(self._go_songs)
         self.result_view.menu_requested.connect(self._go_menu)
         self.result_view.replay_requested.connect(lambda: self._go_player_count(self.current_song))
         self.settings_view.back_requested.connect(self._go_menu)
         self.settings_view.saved.connect(self._on_settings_saved)
 
-        self.statusBar().showMessage(gpu_summary())
         self.stack.setCurrentWidget(self.menu_view)
         self.apply_language()
+        self._refresh_diagnostics()
+        self.navigation = Navigation(self, self._navigation_target, self._activate_control, self._back)
+        self.stack.currentChanged.connect(self._screen_changed)
+        QApplication.instance().focusChanged.connect(self._on_focus_changed)
+        if self.settings.fullscreen:
+            self.setWindowState(self.windowState() | Qt.WindowFullScreen)
+
+    def _resize_theme(self):
+        if self._styled_height != self.height():
+            self._styled_height = self.height()
+            self.setStyleSheet(stage_stylesheet(self.height()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_styled_height"):
+            self._resize_theme()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.navigation.ensure_focus()
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def _refresh_diagnostics(self):
+        developer = self.settings.developer_mode
+        self.join_view.set_developer_mode(developer)
+        self.dancer_view.set_developer_mode(developer)
+        self.calibration_view.set_developer_mode(developer)
+        if developer:
+            self.statusBar().show()
+            self.statusBar().showMessage(gpu_summary())
+        elif self.findChild(QStatusBar):
+            self.statusBar().hide()
+
+    def _navigation_target(self):
+        view = self.stack.currentWidget()
+        if view is self.game_view:
+            if view.paused:
+                return view.pause_panel, view.resume_button
+            return view, view.pause_button
+        if view is self.result_view and view.pages.currentWidget() is view.moves_page:
+            return view.moves_page, view.moves_back
+        defaults = {
+            self.menu_view: self.menu_view.play,
+            self.song_view: self.song_view.play_btn if self.song_view.play_btn.isEnabled()
+                else self.song_view.import_btn,
+            self.player_count_view: self.player_count_view.buttons[self.player_count_view._selected - 1],
+            self.join_view: self.join_view.start_btn if self.join_view.start_btn.isEnabled()
+                else self.join_view.just_watch_btn,
+            self.dancer_view: self.dancer_view.confirm_btn if self.dancer_view.confirm_btn.isEnabled()
+                else next(iter(self.dancer_view._buttons), self.dancer_view.auto_btn),
+            self.calibration_view: self.calibration_view.back_btn,
+            self.result_view: self.result_view.replay_btn,
+            self.settings_view: self.settings_view.save_btn,
+        }
+        return view, defaults.get(view)
+
+    def _focus_default(self):
+        _, button = self._navigation_target()
+        if button is not None and button.isVisible() and button.isEnabled():
+            button.setFocus(Qt.OtherFocusReason)
+        else:
+            self.navigation.ensure_focus()
+
+    def _screen_changed(self, index):
+        current = self.stack.widget(index)
+        self.shared.set_setup_preview(current in (self.join_view, self.calibration_view))
+        if current is not self.calibration_view:
+            self.calibration_view.stop()
+        if current is not self.join_view:
+            self.join_view.stop()
+        self._focus_default()
+
+    def _on_focus_changed(self, old, current):
+        if current is None and self.isActiveWindow():
+            QTimer.singleShot(0, self.navigation, self.navigation.ensure_focus)
+
+    def _activate_control(self, widget):
+        if widget is self.song_view.list_widget:
+            self.song_view._play()
+            return True
+        return False
+
+    def _back(self):
+        current = self.stack.currentWidget()
+        if current is self.game_view:
+            self.game_view.toggle_pause()
+        elif current is self.result_view and self.result_view.pages.currentWidget() is self.result_view.moves_page:
+            self.result_view.close_moves()
+        elif current is self.menu_view:
+            return
+        else:
+            actions = {
+                self.song_view: self._go_menu,
+                self.player_count_view: self._go_songs,
+                self.join_view: self._go_player_count_back,
+                self.dancer_view: self._go_lobby,
+                self.calibration_view: self._back_from_calibration,
+                self.result_view: self._go_menu,
+                self.settings_view: self._go_menu,
+            }
+            actions[current]()
+
+    def _back_from_calibration(self):
+        if self.current_song and self.current_song.num_dancers > 1:
+            for player in self.player_manager.players:
+                player.reference_dancer_id = None
+            self.dancer_view.begin(self.current_song)
+            self.stack.setCurrentWidget(self.dancer_view)
+        else:
+            self._go_lobby()
 
     def apply_language(self, lang: str | None = None) -> None:
         """Retranslates every view to the current language (hot switch)."""
@@ -2448,6 +1764,9 @@ class MainWindow(QMainWindow):
             pass
         self.song_view.refresh()
         self.stack.setCurrentWidget(self.song_view)
+        selected = self.song_view.list_widget.currentItem()
+        if selected is not None:
+            self.song_view.list_widget.scrollToItem(selected)
 
     def _go_settings(self) -> None:
         try:
@@ -2508,8 +1827,13 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.join_view)
 
     def _go_lobby(self) -> None:
-        self.stack.setCurrentWidget(self.join_view)
-        self.join_view.begin()
+        self._start_lobby(self.current_song)
+
+    def _start_watching(self) -> None:
+        self.join_view.stop()
+        self.stack.setCurrentWidget(self.game_view)
+        self.game_view.begin(self.current_song, None)
+        self._focus_default()
 
     def _on_join_finished(self, pm) -> None:
         self.player_manager = pm
@@ -2557,25 +1881,10 @@ class MainWindow(QMainWindow):
         self._start_lobby(song)
 
     def _start_game(self) -> None:
-        # game: always YOLO11n (same as lobby/calibration);
-        # person count = expected player count.
-        exp = getattr(self.player_manager, "expected_players", None)
-        if self.camera_thread:
-            try:
-                use_multi = True
-                self.camera_thread.set_multi(use_multi)
-                self.camera_thread.set_expected_players(exp)
-                self.camera_thread.set_song_num_dancers(
-                    getattr(self.current_song, "num_dancers", None))
-                self.camera_thread.request_tracking_reset()
-            except Exception:
-                pass
-        # pass player_manager to game_view
-        try:
-            self.game_view.begin(self.current_song, self.player_manager)
-        except TypeError:
-            self.game_view.begin(self.current_song)
+        # Keep the live detector and the tracks claimed in the lobby.
         self.stack.setCurrentWidget(self.game_view)
+        self.game_view.begin(self.current_song, self.player_manager)
+        self._focus_default()
 
     def _show_results(self, payload: dict) -> None:
         # payload may be {summary, recording, song} (new) or an old summary (tests)
@@ -2604,9 +1913,9 @@ class MainWindow(QMainWindow):
             self.settings_view.settings = self.settings
         except Exception:
             pass
+        self.game_view.settings = self.settings
         self.apply_language()
-        code = normalize_lang(getattr(self.settings, "language", "en"))
-        self.statusBar().showMessage(tr(code, "main.settings_saved") + gpu_summary(), 4000)
+        self._refresh_diagnostics()
         self._go_menu()
 
     # ---------- camera ----------
@@ -2647,11 +1956,9 @@ class MainWindow(QMainWindow):
             self.camera_thread.start()
 
     def _on_camera_stats(self, fps: float, brightness: float, backend: str) -> None:
-        self.calibration_view.update_stats(fps, brightness, backend)
-        try:
+        if self.settings.developer_mode:
+            self.calibration_view.update_stats(fps, brightness, backend)
             self.join_view.update_stats(fps, brightness, backend)
-        except Exception:
-            pass
 
     def stop_camera(self) -> None:
         if self.camera_thread is not None and self.camera_thread.isRunning():
@@ -2698,7 +2005,7 @@ class MainWindow(QMainWindow):
             song = int(song) if song is not None else None
         except Exception:
             song = None
-        return exp, song
+        return exp, song if exp is None else None
 
     def _apply_saved_multi_config(self, thread, saved: dict | None) -> None:
         """Re-applies the YOLO pipeline to the new thread after recreating it.
@@ -2744,12 +2051,13 @@ class MainWindow(QMainWindow):
         if saved is not None and self.camera_thread is not None:
             self._apply_saved_multi_config(self.camera_thread, saved)
 
-    def _on_frame(self, qimg) -> None:
+    def _on_frame(self, qimg, tracks) -> None:
         current = self.stack.currentWidget()
-        if current is self.calibration_view:
-            self.calibration_view.update_frame(qimg)
-        elif current is self.join_view:
-            self.join_view.update_frame(qimg)
+        if current in (self.calibration_view, self.join_view):
+            if tracks is None:
+                return
+            current.camera_label.set_tracks(tracks, self.player_manager.players)
+            current.update_frame(qimg)
         elif current is self.game_view:
             self.game_view.update_frame(qimg)
         elif current is self.player_count_view:
@@ -2758,8 +2066,8 @@ class MainWindow(QMainWindow):
 
     def _on_device_warning(self, message: str) -> None:
         code = normalize_lang(getattr(self.settings, "language", "en"))
-        shown = self._tr_device_msg(message, code)
-        self.statusBar().showMessage(str(shown or ""), 6000)
+        if self.settings.developer_mode:
+            self.statusBar().showMessage(self._tr_device_msg(message, code), 6000)
 
     @staticmethod
     def _tr_device_msg(message: str, code: str) -> str:
@@ -2774,9 +2082,21 @@ class MainWindow(QMainWindow):
 
     def _on_camera_failed(self, message: str) -> None:
         code = normalize_lang(getattr(self.settings, "language", "en"))
-        shown = self._tr_camera_msg(message, code)
-        self.statusBar().showMessage(tr(code, "main.camera_title") + ": " + shown, 6000)
-        QMessageBox.warning(self, tr(code, "main.camera_title"), shown)
+        self.shared.update_multi({}, time.monotonic(), 0)
+        if self.settings.developer_mode:
+            shown = self._tr_camera_msg(message, code)
+            self.statusBar().showMessage(shown, 6000)
+        current = self.stack.currentWidget()
+        if current is self.join_view:
+            self.join_view.clear_camera()
+            self.join_view.camera_warning.setText(tr(code, "stage.camera_problem"))
+            self.join_view.camera_warning.show()
+        elif current is self.calibration_view:
+            self.calibration_view.clear_camera()
+            self.calibration_view.camera_warning.setText(tr(code, "stage.camera_retry"))
+            self.calibration_view.camera_warning.show()
+        elif current is self.game_view and not self.game_view.watching:
+            self.game_view.show_camera_warning()
 
     @staticmethod
     def _tr_camera_msg(message: str, code: str) -> str:
@@ -2802,5 +2122,8 @@ class MainWindow(QMainWindow):
             self.settings_view._stop_scan()
         except Exception:
             pass
+        self.game_view.stop()
+        self.calibration_view.stop()
+        self.join_view.stop()
         self.stop_camera()
         event.accept()
