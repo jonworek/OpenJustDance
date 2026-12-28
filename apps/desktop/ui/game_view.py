@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,7 +24,6 @@ from apps.desktop.controller import GameController
 from apps.desktop.i18n import normalize_lang, tr
 from apps.desktop.settings import Settings
 from apps.desktop.threads import SharedState
-from apps.desktop.ui.playback import SongPlayback
 from apps.desktop.ui.stage_widgets import (
     FittedLabel,
     PlayerCard,
@@ -58,7 +57,13 @@ class GameView(QWidget):
         self._lang = "en"
         self.synchronizer = None
         self.player = None
-        self.media = None
+        self._media_player = None
+        self._video_sink = None
+        self._last_frame_time = None
+        self._video_timer = QTimer(self)
+        self._video_timer.setTimerType(Qt.PreciseTimer)
+        self._video_timer.setInterval(34)
+        self._video_timer.timeout.connect(self._poll_video_frame)
         self.timer = QTimer(self)
         self.timer.setInterval(50)
         self.timer.timeout.connect(self._tick)
@@ -345,22 +350,30 @@ class GameView(QWidget):
         self._finished = True
         self.paused = False
         self.timer.stop()
+        self._video_timer.stop()
         self.pause_panel.hide()
         self.pause_button.show()
         self.shared.request_player_views(())
         self.shared.set_reference_aspect(None)
-        if self.player is not None:
-            self.player.stop()
-            self.player = None
+        player, self.player = self.player, None
+        if player is not None:
+            # Keep the sink attached through stop and reuse it for the next song.
+            player.stop()
 
     def _setup_player(self, song) -> None:
-        if self.media is None:
-            self.media = SongPlayback(self)
-            self.media.positionChanged.connect(self._on_position)
-            self.media.mediaStatusChanged.connect(self._on_status)
-            self.media.errorOccurred.connect(self._on_player_error)
-            self.media.imageReady.connect(self._on_video_image)
-        self.player = self.media
+        if self._media_player is None:
+            self._media_player = QMediaPlayer(self)
+            device = QMediaDevices.defaultAudioOutput()
+            if not device.isNull():
+                audio = QAudioOutput(device, self._media_player)
+                self._media_player.setAudioOutput(audio)
+            self._video_sink = QVideoSink(self._media_player)
+            self._media_player.setVideoSink(self._video_sink)
+            self._media_player.positionChanged.connect(self._on_position)
+            self._media_player.mediaStatusChanged.connect(self._on_status)
+            self._media_player.errorOccurred.connect(self._on_player_error)
+        self.player = self._media_player
+        self._last_frame_time = None
         url = QUrl()
         if song.path:
             for name in ("song.mp4", "song.mp3"):
@@ -368,7 +381,28 @@ class GameView(QWidget):
                 if candidate.exists():
                     url = QUrl.fromLocalFile(str(candidate))
                     break
-        self.media.open(url)
+        self.player.setSource(url)
+        if not url.isEmpty():
+            self.player.play()
+            self._video_timer.start()
+
+    def _poll_video_frame(self) -> None:
+        # Poll the sink so the decoder never calls Python to deliver frames.
+        if self.player is None:
+            return
+        frame = self._video_sink.videoFrame()
+        if not frame.isValid():
+            return
+        timestamp = frame.startTime()
+        if timestamp >= 0 and timestamp == self._last_frame_time:
+            return
+        self._last_frame_time = timestamp
+        image = frame.toImage()
+        if not image.isNull():
+            target = self.video_widget.size()
+            if image.width() > target.width() or image.height() > target.height():
+                image = image.scaled(target, Qt.KeepAspectRatio, Qt.FastTransformation)
+            self._on_video_image(image)
 
     def _on_video_image(self, image: QImage) -> None:
         self.video_widget.set_image(image)

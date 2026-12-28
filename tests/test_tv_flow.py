@@ -18,7 +18,6 @@ from apps.desktop.settings import Settings
 from apps.desktop.threads import CameraThread, TrackedPerson
 from apps.desktop.ui import navigation
 from apps.desktop.ui.game_view import GameView
-from apps.desktop.ui.playback import _MediaWorker
 from apps.desktop.ui.stage_widgets import stars_for_accuracy
 from apps.desktop.ui.views import MainWindow
 from engine.pose_engine.skeleton import Pose
@@ -517,8 +516,8 @@ def test_camera_capture_uses_full_resolution_without_changing_detector_input(
         assert image.pixelColor(1, 0).red() == int(capture[0, x + 1, 2])
 
 
-def test_keyboard_repeat_schedule_and_video_throttle(window):
-    win, song = window
+def test_keyboard_repeat_schedule(window):
+    win, _ = window
     QTest.keyPress(win.menu_view.play, Qt.Key_Down)
     focus_on(win.menu_view.settings_btn)
     assert win.navigation._key_timer.interval() == 400
@@ -527,22 +526,6 @@ def test_keyboard_repeat_schedule_and_video_throttle(window):
     assert win.navigation._key_timer.interval() == 120
     QTest.keyRelease(win.menu_view.quit_btn, Qt.Key_Down)
     assert not win.navigation._key_timer.isActive()
-
-    win.current_song = song
-    win._start_watching()
-
-    class Frame:
-        converted = 0
-
-        def toImage(self):
-            self.converted += 1
-            return QImage()
-
-    frame = Frame()
-    worker = _MediaWorker()
-    worker._frame(frame)
-    worker._frame(frame)
-    assert frame.converted == 1
 
 
 def test_sdl_joystick_polling_and_device_mapping(app):

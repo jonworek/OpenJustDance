@@ -2109,15 +2109,6 @@ class MainWindow(QMainWindow):
         return message
 
     def closeEvent(self, event) -> None:
-        media = self.game_view.media
-        if media is not None and media.thread_handle.isRunning():
-            event.ignore()
-            if not getattr(self, "_closing_media", False):
-                self._closing_media = True
-                self.game_view.stop()
-                media.thread_handle.finished.connect(self.close)
-                media.shutdown()
-            return
         try:
             self.settings_view._stop_scan()
         except Exception:
