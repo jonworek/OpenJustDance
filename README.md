@@ -36,7 +36,8 @@ video complete in [NewJeans - OMG Test (Long)](https://www.youtube.com/watch?v=g
 - **Full game flow**: `Menu → SongSelect → PlayerCount (1–4) → Join (T-pose) → DancerSelect → Calibration → Game → Result`.
 - **Repeatable dancer picks**: several players can choose the same dancer; photo cards are real crops from `song.mp4` at the pose instant.
 - **Fair comparison**: hip-centered, shoulder-width normalized poses (y-up), aspect-ratio compensation (vertical 9:16 vs horizontal camera), neutral empty frames.
-- **Configurable**: camera, mirror, backend, inference device (`auto|cuda|cpu`), language (`en|es`), difficulty presets, smoothing, PiP vs developer view.
+- **TV dance stage**: a centred reference video with translucent camera views in its upper corners and high-contrast player scores. Just watch shows the whole camera view when one is available. Song audio follows the system’s default output.
+- **Configurable**: camera, mirror, backend, inference device (`auto|cuda|cpu`), language (`en|es`), difficulty presets, smoothing and stacked developer view.
 - **Local-only**: camera and videos never leave your machine. See [Privacy & Performance](docs/PRIVACY_PERFORMANCE.md).
 
 ## Demo Steps
