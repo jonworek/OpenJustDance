@@ -36,7 +36,7 @@ video complete in [NewJeans - OMG Test (Long)](https://www.youtube.com/watch?v=g
 - **Full game flow**: `Menu → SongSelect → PlayerCount (1–4) → Join (T-pose) → DancerSelect → Calibration → Game → Result`.
 - **Repeatable dancer picks**: several players can choose the same dancer; photo cards are real crops from `song.mp4` at the pose instant.
 - **Fair comparison**: hip-centered, shoulder-width normalized poses (y-up), aspect-ratio compensation (vertical 9:16 vs horizontal camera), neutral empty frames.
-- **TV dance stage**: a centred reference video with translucent camera views in its upper corners and high-contrast player scores. Just watch shows the whole camera view when one is available. Song audio follows the system’s default output.
+- **TV dance stage**: a centred reference video with star meters beside it and camera views and scores below it. Just watch shows the whole camera view in the bottom row when one is available. Song audio follows the system’s default output.
 - **Configurable**: camera, mirror, backend, inference device (`auto|cuda|cpu`), language (`en|es`), difficulty presets, smoothing and stacked developer view.
 - **Local-only**: camera and videos never leave your machine. See [Privacy & Performance](docs/PRIVACY_PERFORMANCE.md).
 
@@ -95,7 +95,7 @@ Details: [Architecture](docs/ARCHITECTURE.md) · [Song format](docs/SONG_FORMAT.
 3. **Join** — hold a T-pose to claim a track (`0.6 s` hold, `0.55` min score). Manual add supported.
 4. **DancerSelect** — each player picks any reference dancer (repeats allowed). Skipped when the song has 1 dancer.
 5. **Calibration** — body detected → full joints → stable head. Light level is informational only.
-6. **Game** — large reference video + small camera overlay (PiP), per-player rating badges, 50 ms tick, 10 Hz recording.
+6. **Game** — centred reference video, side star meters, and a lower row for player cameras, scores and ratings.
 7. **Result** — score, stars (`≥80%: 5, ≥60%: 4, ≥40%: 3, ≥20%: 2, else 1`), per-player Perfect/Great/Good/Ok/Miss breakdown + side-by-side comparison scrubber.
 
 Design rationale: [DESIGN.md](docs/DESIGN.md).

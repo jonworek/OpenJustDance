@@ -25,13 +25,14 @@ from apps.desktop.i18n import normalize_lang, tr
 from apps.desktop.settings import Settings
 from apps.desktop.threads import SharedState
 from apps.desktop.ui.audio_route import AudioRoute
-from apps.desktop.ui.stage_overlays import CameraOverlay, PlayerCard
+from apps.desktop.ui.stage_players import CameraTile, PlayerCard
+from apps.desktop.ui.stage_sides import StageGlow, StarMeter
+from apps.desktop.ui.star_progress import StarProgress
 from apps.desktop.ui.stage_widgets import (
     FittedLabel,
     StageImage,
     format_score,
     size_text,
-    stars_for_accuracy,
     text_size,
 )
 from apps.desktop.ui.theme import COLORS
@@ -87,10 +88,14 @@ class GameView(QWidget):
         self.watching = True
         self.paused = False
         self.cards = {}
+        self.meters = {}
+        self._star_progress = {}
+        self._glow_at = float("-inf")
+        self.glow = StageGlow(self)
         self.player_rows = {}
         self.video_widget = StageImage(self, matte="#000000")
         self.video_widget.setObjectName("referenceVideo")
-        self.watch_camera = CameraOverlay(COLORS["accent2"], self.video_widget)
+        self.watch_camera = CameraTile(COLORS["accent2"], self)
         self.watch_camera.setObjectName("watchCamera")
         self.watch_camera.hide()
         self._watch_image = QImage()
@@ -123,10 +128,14 @@ class GameView(QWidget):
         self.progress.setTextVisible(False)
         self.pause_button = QPushButton(self)
         self.pause_button.clicked.connect(self.toggle_pause)
-        self.camera_warning = QLabel(self.video_widget, objectName="warn")
+        self.pause_button.hide()
+        self._pause_reveal = QTimer(self, singleShot=True, interval=3000)
+        self._pause_reveal.setTimerType(Qt.PreciseTimer)
+        self._pause_reveal.timeout.connect(self._hide_pause_button)
+        self.camera_warning = QLabel(self)
         self.camera_warning.setAlignment(Qt.AlignCenter)
         self.camera_warning.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.camera_warning.setWordWrap(True)
+
         self.camera_warning.hide()
 
         self.pause_panel = QFrame(self)
@@ -146,6 +155,9 @@ class GameView(QWidget):
         self.quit_song_button.clicked.connect(self.quit_song)
         self.pause_panel.hide()
         self.retranslate()
+        self.setMouseTracking(True)
+        for widget in self.findChildren(QWidget):
+            widget.setMouseTracking(True)
         self.apply_layout_mode(False)
 
     def apply_layout_mode(self, developer_mode: bool) -> None:
@@ -158,8 +170,16 @@ class GameView(QWidget):
             self.video_widget.setParent(self)
         self.video_card.setVisible(stacked)
         self.video_widget.show()
-        for card in self.cards.values():
-            card.setVisible(not stacked)
+        self.glow.setVisible(not stacked)
+        self.progress.setStyleSheet("" if stacked else
+            f"QProgressBar {{ border:0; border-radius:0; background:{COLORS['line']}; }}"
+            "QProgressBar#spotlight::chunk { border-radius:0; }")
+        for widget in (*self.cards.values(), *self.meters.values()):
+            widget.setVisible(not stacked)
+        if stacked:
+            self.pause_button.show()
+        else:
+            self._hide_pause_button()
         self._layout_stage()
 
     def resizeEvent(self, event):
@@ -170,23 +190,41 @@ class GameView(QWidget):
         w, h = self.width(), self.height()
         if not w or not h:
             return
-        gap = max(5, round(h * 0.014))
-        stacked = self._developer_mode and not self.watching
-        metadata_h = text_size(h, 0.079)
-        if stacked:
-            vw = w - 2 * gap
-            self.video_card.setGeometry(gap, gap, vw, h - metadata_h - 2 * gap)
-            footer_y = self.video_card.geometry().bottom() + 1
+        if self._developer_mode and not self.watching:
+            self._layout_stacked(w, h)
         else:
-            available_h = max(1, h - metadata_h - 2 * gap)
-            vw = min(w - 2 * gap, round(available_h * 16 / 9))
-            vh = round(vw * 9 / 16)
-            self.video_widget.setGeometry((w - vw) // 2, gap, vw, vh)
-            footer_y = vh + gap
-            self._layout_overlays()
+            video_w = min(round(w * 0.805), round(h * 0.805 * 16 / 9))
+            video_h = round(video_w * 9 / 16)
+            video_x = (w - video_w) // 2
+            self.video_widget.setGeometry(video_x, 0, video_w, video_h)
+            self.glow.setGeometry(0, 0, w, video_h)
+            self.glow.lower()
+            self.glow.set_viewport(self.video_widget.geometry())
+            line_h = max(1, round(h * 0.006))
+            self.progress.setGeometry(0, video_h, w, line_h)
+            self._layout_metadata()
+            self._layout_players()
+            self._layout_meters(video_x, video_h)
+            if not self._watch_image.isNull():
+                self._layout_watch_camera()
 
-        x = gap if stacked else (w - vw) // 2
-        footer_gap = gap if stacked else gap // 2
+        size_text(self.pause_title, text_size(h, 0.045), bold=True)
+        for button in (self.resume_button, self.quit_song_button):
+            size_text(button, text_size(h))
+        panel = self.pause_panel.sizeHint().expandedTo(self.pause_panel.minimumSizeHint())
+        panel.setWidth(max(panel.width(), round(w * 0.30)))
+        self.pause_panel.setGeometry(
+            (w - panel.width()) // 2, (h - panel.height()) // 2, panel.width(), panel.height()
+        )
+
+    def _layout_stacked(self, w, h):
+        gap = max(5, round(h * 0.014))
+        metadata_h = text_size(h, 0.079)
+        vw = w - 2 * gap
+        self.video_card.setGeometry(gap, gap, vw, h - metadata_h - 2 * gap)
+        footer_y = self.video_card.geometry().bottom() + 1
+        x = gap
+        footer_gap = gap
         title_h = text_size(h, 0.037)
         artist_h = text_size(h, 0.026)
         time_w = text_size(h, 0.32)
@@ -204,54 +242,95 @@ class GameView(QWidget):
         bar_y = footer_y + footer_gap + title_h + artist_h
         self.progress.setGeometry(x, bar_y, vw, max(5, gap * 2 // 3))
 
-        size_text(self.pause_title, text_size(h, 0.045), bold=True)
-        for button in (self.resume_button, self.quit_song_button):
-            size_text(button, text_size(h))
-        panel = self.pause_panel.sizeHint().expandedTo(self.pause_panel.minimumSizeHint())
-        panel.setWidth(max(panel.width(), round(w * 0.30)))
-        self.pause_panel.setGeometry(
-            (w - panel.width()) // 2, (h - panel.height()) // 2, panel.width(), panel.height()
-        )
+    def _layout_metadata(self):
+        w, h = self.width(), self.height()
+        gap = text_size(h, 0.016)
+        y = self.progress.geometry().bottom() + 1
+        row_h = max(1, int(h * 0.04))
+        px = text_size(h)
+        size_text(self.song_title, text_size(h, 0.024), bold=True)
+        size_text(self.song_artist, px, color=COLORS["text2"])
+        size_text(self.time_label, px, color=COLORS["text2"])
+        self.pause_button.setStyleSheet(f"font-size:{px}px; padding:0 {gap}px;")
+        size_text(self.camera_warning, px, bold=True, color="#ffd582")
+        time_w = max(self.time_label.fontMetrics().horizontalAdvance(self.time_label.text()),
+                     self.time_label.fontMetrics().horizontalAdvance("00:00 / 00:00"))
+        right = w - gap - time_w
+        self.time_label.setGeometry(right, y, time_w, row_h)
+        for widget in (self.pause_button, self.camera_warning):
+            if not widget.isHidden():
+                width = widget.fontMetrics().horizontalAdvance(widget.text()) + gap * 2
+                if widget is self.pause_button:
+                    width += 8  # Reserve room for the focus outline.
+                right -= width + gap
+                widget.setGeometry(right, y, width, row_h)
+        available = max(0, right - 2 * gap)
+        title_w = available
+        if self.song_artist.text():
+            title_w = min(self.song_title.fontMetrics().horizontalAdvance(self.song_title.text()) + 2,
+                          int(available * 0.67))
+        self.song_title.setGeometry(gap, y, title_w, row_h)
+        self.song_artist.setGeometry(gap + title_w + gap, y,
+                                     max(0, available - title_w - gap), row_h)
 
-    def _layout_overlays(self):
-        vw, vh = self.video_widget.width(), self.video_widget.height()
-        inset = max(4, round(vh * 0.014))
-        card_w = max(1, int(vw * 0.24) - inset)
-        card_h = max(1, round(vh * (0.28 if len(self.cards) > 2 else 0.37)))
-        for index, card in enumerate(self.cards.values()):
-            x = vw - inset - card_w if index % 2 else inset
-            y = inset + (index // 2) * (card_h + inset)
-            card.setGeometry(x, y, card_w, card_h)
-            card.resize_text(self.height())
-        if self.cards and not self._finished and self.isVisible():
-            self._request_views()
+    def _layout_players(self):
+        count = len(self.cards)
+        top = self.progress.geometry().bottom() + 1 + int(self.height() * 0.04)
+        if count:
+            width = self.width() // count
+            for index, card in enumerate(self.cards.values()):
+                card.setGeometry(index * width, top, width, self.height() - top)
+                card.resize_contents(self.height(), count)
+            if not self._finished and self.isVisible():
+                self._request_views()
 
-        self._layout_camera_warning(vw, vh)
-        if not self._watch_image.isNull():
-            self._layout_watch_camera()
-
-    def _layout_camera_warning(self, vw, vh):
-        inset = max(4, round(vh * 0.014))
-        size_text(self.camera_warning, text_size(self.height()), bold=True)
-        text_width = self.camera_warning.fontMetrics().horizontalAdvance(self.camera_warning.text())
-        warning_w = min(int(vw * 0.52) - 2 * inset, text_width + 4 * inset)
-        warning_h = min(text_size(self.height(), 0.061), int(vh * 0.4) - inset)
-        self.camera_warning.setGeometry((vw - warning_w) // 2, inset, warning_w, warning_h)
+    def _layout_meters(self, side_width, video_h):
+        meters = list(self.meters.values())
+        left = (len(meters) + 1) // 2
+        width = max(1, round(side_width * 0.36))
+        height = round(video_h * 0.76)
+        gap = max(2, round(side_width * 0.09))
+        for group, offset in ((meters[:left], 0), (meters[left:], self.width() - side_width)):
+            used = len(group) * width + (len(group) - 1) * gap
+            x = offset + (side_width - used) // 2
+            for meter in group:
+                meter.setGeometry(x, (video_h - height) // 2, width, height)
+                x += width + gap
 
     def _layout_watch_camera(self):
-        vw, vh = self.video_widget.width(), self.video_widget.height()
-        inset = max(4, round(vh * 0.014))
+        top = self.progress.geometry().bottom() + 1 + int(self.height() * 0.04)
+        row_h = self.height() - top
         target = self._watch_image.size()
-        target.scale(int(vw * 0.24) - inset, int(vh * 0.60) - inset, Qt.KeepAspectRatio)
+        target.scale(self.width() - 12, min(row_h, text_size(self.height(), 0.134)),
+                     Qt.KeepAspectRatio)
         if target.isEmpty():
             return
-        self.watch_camera.setGeometry(vw - inset - target.width(), inset,
+        self.watch_camera.setGeometry((self.width() - target.width()) // 2,
+                                      top + (row_h - target.height()) // 2,
                                       target.width(), target.height())
         image = self._watch_image
         if image.width() > target.width() or image.height() > target.height():
             image = image.scaled(target, Qt.KeepAspectRatio, Qt.FastTransformation)
         self.watch_camera.set_image(image)
         self.watch_camera.show()
+
+    def reveal_pause_button(self):
+        if self._finished or self.paused or self._developer_mode and not self.watching:
+            return
+        if self.pause_button.isHidden():
+            self.pause_button.show()
+            self._layout_metadata()
+        self._pause_reveal.start()
+
+    def _hide_pause_button(self):
+        self._pause_reveal.stop()
+        if self.pause_button.hasFocus():
+            self.pause_button.clearFocus()
+        if self.hasFocus():
+            self.clearFocus()
+        self.pause_button.hide()
+        if not (self._developer_mode and not self.watching):
+            self._layout_metadata()
 
     def _clear_watch_camera(self, now):
         self._watch_after = now
@@ -275,6 +354,8 @@ class GameView(QWidget):
         self.time_label.setText(f"0:00 / {format_time(song.duration)}")
         self.progress.setValue(0)
         self.video_widget.set_image(QImage())
+        self.glow.set_frame(QImage())
+        self._glow_at = float("-inf")
         self.camera_label.clear()
         self.camera_warning.hide()
         self._layout_stage()
@@ -298,11 +379,14 @@ class GameView(QWidget):
             self._request_views()
 
     def _setup_player_ui(self, players, settings):
-        for card in self.cards.values():
-            card.hide()
-            card.setParent(None)
-            card.deleteLater()
+        for widget in (*self.cards.values(), *self.meters.values()):
+            widget.hide()
+            widget.setParent(None)
+            widget.deleteLater()
         self.cards.clear()
+        self.meters.clear()
+        self._star_progress.clear()
+        dancer_times = {}
         while self.multi_layout.count():
             row = self.multi_layout.takeAt(0).widget()
             row.hide()
@@ -320,7 +404,15 @@ class GameView(QWidget):
             self.multi_controllers[pid] = player.controller
             if player.reference_dancer_id is None:
                 player.reference_dancer_id = 0
-            self.cards[pid] = PlayerCard(number, self._lang, self.video_widget)
+            card = PlayerCard(number, self._lang, self)
+            self.cards[pid] = card
+            if not settings.developer_mode:
+                self.meters[pid] = StarMeter(number, card.color, self)
+                dancer = player.reference_dancer_id
+                if dancer not in dancer_times:
+                    dancer_times[dancer] = [frame.time for frame in self.song.poses
+                                            if not frame.is_empty_for(dancer)]
+                self._star_progress[pid] = StarProgress(dancer_times[dancer])
             row = QWidget()
             layout = QHBoxLayout(row)
             label = QLabel()
@@ -342,6 +434,8 @@ class GameView(QWidget):
         self.pause_title.setText(tr(self._lang, "stage.paused"))
         self.resume_button.setText(tr(self._lang, "stage.resume"))
         self.quit_song_button.setText(tr(self._lang, "stage.quit_song"))
+        for meter in self.meters.values():
+            meter.retranslate(self._lang)
         for pid, card in self.cards.items():
             card.name_label.setText(tr(self._lang, "stage.player", n=card.player_id))
             p = self.player_manager.get_by_player(pid)
@@ -378,7 +472,7 @@ class GameView(QWidget):
             self._layout_stage()
             self.pause_panel.show()
             self.pause_panel.raise_()
-            self.pause_button.hide()
+            self._hide_pause_button()
             self.resume_button.setFocus()
         else:
             self.pause_panel.hide()
@@ -386,8 +480,11 @@ class GameView(QWidget):
             self._last_advance_wall = time.monotonic()
             self._audio_route.refresh(force=True)
             self.player.play()
-            self.pause_button.show()
-            self.pause_button.setFocus()
+            if self._developer_mode and not self.watching:
+                self.pause_button.show()
+                self.pause_button.setFocus()
+            else:
+                self._hide_pause_button()
 
     def show_camera_warning(self):
         if self.watching:
@@ -396,8 +493,8 @@ class GameView(QWidget):
         if self._developer_mode:
             return
         self.camera_warning.setText(tr(self._lang, "stage.camera_disconnected"))
-        self._layout_camera_warning(self.video_widget.width(), self.video_widget.height())
         self.camera_warning.show()
+        self._layout_metadata()
 
     def quit_song(self):
         self.stop()
@@ -412,7 +509,7 @@ class GameView(QWidget):
         self.shared.set_watch_preview(False)
         self._clear_watch_camera(time.monotonic())
         self.pause_panel.hide()
-        self.pause_button.show()
+        self._hide_pause_button()
         self.shared.request_player_views(())
         self.shared.set_reference_aspect(None)
         player, self.player = self.player, None
@@ -463,6 +560,10 @@ class GameView(QWidget):
 
     def _on_video_image(self, image: QImage) -> None:
         self.video_widget.set_image(image)
+        now = time.monotonic()
+        if not self.glow.isHidden() and not image.isNull() and now - self._glow_at >= 0.4:
+            self.glow.set_frame(image)
+            self._glow_at = now
 
     def update_frame(self, image, captured_at=None) -> None:
         if image is None or image.isNull() or self._finished:
@@ -478,7 +579,9 @@ class GameView(QWidget):
                 self._watch_image = image
                 self._layout_watch_camera()
             return
-        self.camera_warning.hide()
+        if not self.camera_warning.isHidden():
+            self.camera_warning.hide()
+            self._layout_metadata()
         if not self._developer_mode:
             return
         if now - self._last_cam_wall < self._min_frame_interval:
@@ -496,6 +599,10 @@ class GameView(QWidget):
                 f"{format_time(position_ms / 1000)} / {format_time(duration / 1000)}"
             )
             self.progress.setValue(int(100 * position_ms / duration))
+            if (not (self._developer_mode and not self.watching)
+                    and self.time_label.fontMetrics().horizontalAdvance(self.time_label.text())
+                    > self.time_label.width()):
+                self._layout_metadata()
 
     def _on_status(self, status) -> None:
         if status == QMediaPlayer.MediaStatus.EndOfMedia:
@@ -615,8 +722,10 @@ class GameView(QWidget):
             card.last_rating = result["rating"]
             card.rating_label.setText(tr(self._lang, f"rating.{card.last_rating}"))
             card.score_label.setText(format_score(result["score"], self._lang))
-            accuracy = ctrl.accuracy_sum / ctrl.frames
-            card.set_stars(stars_for_accuracy(accuracy))
+            if pid in self.meters:
+                accuracy = ctrl.accuracy_sum / ctrl.frames
+                value, stars = self._star_progress[pid].scored(t, accuracy, result["score"])
+                self.meters[pid].set_progress(value, stars)
             if self._developer_mode:
                 score_box.set_value(str(result["score"]))
                 combo_box.set_value(str(result["combo"]))

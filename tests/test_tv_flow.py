@@ -101,7 +101,7 @@ def focus_on(button):
 
 
 def key(keycode):
-    focus = QApplication.focusWidget()
+    focus = QApplication.focusWidget() or QApplication.activeWindow()
     assert focus is not None
     QTest.keyClick(focus, keycode)
     QApplication.processEvents()
@@ -120,8 +120,11 @@ def set_tracks(shared, ids):
 def assert_screen(window, view):
     assert window.stack.currentWidget() is view
     focus = QApplication.focusWidget()
-    assert view.isAncestorOf(focus)
-    focus_on(focus)
+    if view is window.game_view and view.pause_button.isHidden() and not view.paused:
+        assert focus is None
+    else:
+        assert view.isAncestorOf(focus)
+        focus_on(focus)
     for widget in view.findChildren(QPushButton):
         if widget.isVisibleTo(view):
             assert view.rect().contains(rect_in(widget, view)), widget.text()
@@ -187,60 +190,65 @@ def test_stage_and_play_flow_for_every_size_language_and_player_count(window, si
     QApplication.processEvents()
 
     assert_screen(win, game)
-    focus_on(game.pause_button)
+    assert game.pause_button.isHidden()
     video = rect_in(game.video_widget, win)
-    assert video.width() * video.height() >= 0.78 * size[0] * size[1]
+    assert video.width() * video.height() >= 0.62 * size[0] * size[1]
+    assert video.top() <= size[1] * 0.01
     assert abs(video.width() - video.height() * 16 / 9) <= 1
     assert abs(video.left() - (win.width() - video.right() - 1)) <= 1
+    progress = rect_in(game.progress, win)
+    assert progress.top() == video.bottom() + 1
+    assert progress.x() == 0 and progress.width() == win.width()
+    assert 0.004 * size[1] <= progress.height() <= 0.01 * size[1]
+    for widget in (game.song_title, game.song_artist, game.time_label):
+        assert rect_in(widget, win).top() == progress.bottom() + 1
+        assert widget.height() <= 0.04 * size[1]
+
     assert win.shared.player_view_request()[1] == tuple(ids)
-    for widget in (game.song_title, game.song_artist, game.pause_button, game.time_label, game.progress):
-        assert rect_in(widget, win).top() > video.bottom()
     cards = [game.findChild(QWidget, f"playerCard{i}") for i in range(1, count + 1)]
+    meters = [game.findChild(QWidget, f"starMeter{i}") for i in range(1, count + 1)]
     for other in game.findChildren(QWidget):
-        if other.isVisible() and other is not game.video_widget and not any(
-            card is other or card.isAncestorOf(other) for card in cards
-        ):
+        if other.isVisible() and other not in (game.video_widget, game.glow):
             assert not rect_in(other, win).intersects(video), other.objectName()
-    for index, card in enumerate(cards):
+    previous_meter = None
+    for index, (card, meter) in enumerate(zip(cards, meters)):
         assert card.name_label.text() == tr(lang, "stage.player", n=index + 1)
         assert card.score_label.text() == "0"
-        assert len(card.stars_label.text()) == 5
         rect = rect_in(card, win)
-        assert video.contains(rect) and rect.top() > video.top()
+        assert rect.top() > game.time_label.geometry().bottom()
+        assert rect.x() == index * card.width()
         assert card.size() == cards[0].size()
-        if index % 2 == 0:
-            assert rect.left() > video.left()
-            assert rect.right() - video.left() < 0.24 * video.width()
-        else:
-            assert rect.right() < video.right()
-            assert video.right() - rect.left() < 0.24 * video.width()
-        if index >= 2:
-            assert rect.top() > rect_in(cards[index - 2], win).bottom()
-        else:
-            assert rect.top() == rect_in(cards[0], win).top()
-        assert rect.bottom() - video.top() < 0.6 * video.height()
-        minimum, maximum = (0.25, 0.45) if count <= 2 else (0.20, 0.29)
-        assert minimum * video.height() <= card.height() <= maximum * video.height()
-        assert card.testAttribute(Qt.WA_TransparentForMouseEvents)
-        assert game.childAt(rect_in(card, game).center()) is game.video_widget
-        assert card.focusPolicy() == Qt.NoFocus
-        assert card.preview.objectName() == "playerPreview" and card.preview.geometry() == card.rect()
-        assert card.badge.objectName() == "scoreBadge" and card.badge.y() >= 0.6 * card.height()
-        assert card.badge.isAncestorOf(card.name_label) and card.badge.isAncestorOf(card.score_label)
+        assert abs(card.width() * count - win.width()) < count
+        assert card.preview.objectName() == "playerPreview"
+        assert card.preview.height() >= 0.13 * size[1]
+        assert card.preview.width() >= (1.4 if count <= 2 else 1.1) * card.preview.height()
+        assert card.rect().contains(card.preview.geometry())
         card.score_label.setText(format_score(1234567, lang))
-        QApplication.processEvents()
-        assert card.badge.rect().contains(card.score_label.geometry())
-        assert card.score_label.font().pixelSize() >= 0.03 * size[1]
-        for label in (card.name_label, card.score_label, card.rating_label, card.stars_label):
+        assert card.score_label.font().pixelSize() >= (0.045 if count <= 2 else 0.035) * size[1]
+        for label in (card.name_label, card.score_label, card.rating_label):
+            assert label.x() > card.preview.geometry().right()
+            assert card.rect().contains(label.geometry())
             assert label.fontMetrics().horizontalAdvance(label.text()) <= label.width()
             assert label.fontMetrics().height() <= label.height()
         card.score_label.setText("0")
+        assert meter.value == meter.stars == 0
+        assert meter.label == ("J" if lang == "es" else "P") + str(index + 1)
+        assert meter.size() == meters[0].size() and meter.height() >= 0.60 * video.height()
+        meter_rect = rect_in(meter, win)
+        if index < (count + 1) // 2:
+            assert meter_rect.right() < video.left()
+        else:
+            assert meter_rect.left() > video.right()
+        assert meter_rect.bottom() <= video.bottom() and win.rect().contains(meter_rect)
+        if previous_meter:
+            assert meter_rect.left() > previous_meter.right()
+        previous_meter = meter_rect
     assert len({card.color for card in cards}) == count
     win._on_camera_failed("camera detail")
     warning = rect_in(game.camera_warning, win)
-    assert game.camera_warning.isVisible() and video.contains(warning)
-    assert warning.bottom() - video.top() < 0.4 * video.height()
-    assert all(not warning.intersects(rect_in(card, win)) for card in cards)
+    assert game.camera_warning.isVisible() and warning.top() == progress.bottom() + 1
+    assert all(not warning.intersects(rect_in(label, win))
+               for label in (game.song_title, game.song_artist, game.time_label))
     win._on_frame(QImage(16, 9, QImage.Format_RGB32), None)
     assert not game.camera_warning.isVisible()
     set_tracks(win.shared, ids)
@@ -305,7 +313,9 @@ def test_watch_without_camera_end_quit_and_start_normal_game(window, size, lang)
     game = win.game_view
     assert game.watching and not game.cards and not game.multi_controllers
     area = game.video_widget.width() * game.video_widget.height()
-    assert area >= 0.78 * size[0] * size[1]
+    assert area >= 0.62 * size[0] * size[1]
+    video = game.video_widget.geometry()
+    assert not game.meters and game.glow.isVisible()
     assert not win.shared.player_view_request()[1]
     camera = game.watch_camera
     assert camera.objectName() == "watchCamera" and camera.isHidden()
@@ -313,11 +323,9 @@ def test_watch_without_camera_end_quit_and_start_normal_game(window, size, lang)
     image.fill(QColor("#837062"))
     win._on_frame(image, None)
     assert camera.isVisible() and not camera.findChildren(QLabel)
-    video = game.video_widget.rect()
-    assert video.contains(camera.geometry())
-    assert 0.18 * video.width() <= camera.width() <= 0.24 * video.width()
-    assert camera.x() >= 0.76 * video.width()
-    assert camera.geometry().bottom() < 0.6 * video.height()
+    assert camera.y() > game.time_label.geometry().bottom()
+    assert abs(camera.geometry().center().x() - game.rect().center().x()) <= 1
+    assert camera.height() >= 0.13 * size[1]
     assert abs(camera.width() - camera.height() * 16 / 9) <= 2
     assert game.shared.snapshot_player_views() == {}
     win._on_camera_failed("camera detail")
@@ -333,6 +341,7 @@ def test_watch_without_camera_end_quit_and_start_normal_game(window, size, lang)
     player.controller.total_points = 923
     win._start_game()
     assert not game.watching
+    assert game.video_widget.geometry() == video
     assert game.cards[1].score_label.text() == "0"
     assert player.controller.total_points == 0
     assert win.shared.player_view_request()[1] == (71,)
@@ -854,48 +863,116 @@ def test_developer_game_keeps_stacked_technical_view(window):
     assert not game.shared.player_view_request()[1]
 
 
-def test_camera_compositing_keeps_the_badge_opaque(window):
+def test_opaque_cameras_and_dim_video_glow(window, monkeypatch):
     win, song = window
-    win.resize(1280, 720)
     win.current_song = song
     win.player_manager.claim(1)
     win._start_game()
     game = win.game_view
     card = game.cards[1]
-    frame = QImage(card.preview.size(), QImage.Format_RGB32)
-    frame.fill(QColor("#777777"))
-    card.preview.set_image(frame)
-    camera_point = card.pos() + QPoint(card.width() // 2, card.height() // 4)
-    badge_point = card.pos() + card.badge.geometry().center()
-    shots = []
-    for color in ("black", "white"):
-        video = QImage(160, 90, QImage.Format_RGB32)
-        video.fill(QColor(color))
-        game._on_video_image(video)
-        shots.append(game.video_widget.grab().toImage())
-    brightness = [shot.pixelColor(camera_point).red() for shot in shots]
-    assert 0.10 * 255 <= brightness[1] - brightness[0] <= 0.35 * 255
-    assert shots[0].pixelColor(card.pos()) == QColor("black")  # Rounded corner.
-    assert shots[0].pixelColor(card.pos() + QPoint(card.width() // 2, 1)) == QColor(card.color)
-    assert all(shot.pixelColor(badge_point) == QColor("#190f2a") for shot in shots)
+    preview = card.preview
+    camera = QImage(preview.size(), QImage.Format_RGB32)
+    camera.fill(QColor("#777777"))
+    preview.set_image(camera)
+    now = 10.0
+    monkeypatch.setattr("apps.desktop.ui.game_view.time.monotonic", lambda: now)
+    point = QPoint(4, 35)
+    before = game.grab().toImage().pixelColor(point)
+    video = QImage(160, 90, QImage.Format_RGB32)
+    video.fill(QColor("white"))
+    game._on_video_image(video)
+    bright = game.grab().toImage().pixelColor(point)
+    assert before != bright
+    assert 20 < bright.red() < 100
+    assert max(game.glow._image.size().toTuple()) <= 72
+    assert preview.grab().toImage().pixelColor(preview.rect().center()) == QColor("#777777")
+    assert preview.grab().toImage().pixelColor(preview.width() // 2, 1) == QColor(card.color)
 
-    def luminance(color):
-        rgb = [channel / 255 for channel in (color.red(), color.green(), color.blue())]
-        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
-        return sum(v * weight for v, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+    video.fill(QColor("red"))
+    now += 0.39
+    game._on_video_image(video)
+    assert game.grab().toImage().pixelColor(point) == bright
+    now += 0.02
+    game._on_video_image(video)
+    red = game.grab().toImage().pixelColor(point)
+    assert red.red() - red.green() >= 25
 
-    for label in (card.name_label, card.score_label, card.rating_label, card.stars_label):
-        fg = label.palette().windowText().color()
-        assert (luminance(fg) + 0.05) / (luminance(QColor("#190f2a")) + 0.05) >= 4.5
     game.quit_song()
-
     win._start_watching()
-    win._on_frame(frame, None)
-    camera = game.watch_camera
-    watch_point = camera.geometry().center()
-    brightness = []
-    for color in ("black", "white"):
-        video.fill(QColor(color))
-        game._on_video_image(video)
-        brightness.append(game.video_widget.grab().toImage().pixelColor(watch_point).red())
-    assert 0.10 * 255 <= brightness[1] - brightness[0] <= 0.35 * 255
+    assert game.glow._image.isNull()
+    win._on_frame(camera, None)
+    watch = game.watch_camera
+    assert watch.grab().toImage().pixelColor(watch.rect().center()) == QColor("#777777")
+
+
+def test_pause_mouse_reveal_expires_even_when_focused(window):
+    win, song = window
+    win.current_song = song
+    win._start_watching()
+    game = win.game_view
+    game.timer.stop()
+    assert game.pause_button.isHidden()
+    key(Qt.Key_Return)
+    key(Qt.Key_Left)
+    win.navigation.dispatch("confirm")
+    assert not game.paused and QApplication.focusWidget() is None
+    QTest.mouseMove(game.video_widget, QPoint(40, 20))
+    assert game.pause_button.isVisible() and game._pause_reveal.interval() == 3000
+    game.pause_button.setFocus()
+    focus_on(game.pause_button)
+    assert game.pause_button.y() == game.song_title.y()
+    assert game.pause_button.x() > game.song_artist.geometry().right()
+    assert game.pause_button.geometry().right() < game.time_label.x()
+    QTest.qWait(60)
+    QTest.mouseMove(game.video_widget, QPoint(50, 25))
+    assert game._pause_reveal.remainingTime() >= 2980
+    QTest.qWait(3030)
+    assert game.pause_button.isHidden() and QApplication.focusWidget() is None
+    key(Qt.Key_Backspace)
+    assert game.paused
+    key(Qt.Key_Return)
+    assert not game.paused and game.pause_button.isHidden()
+
+
+def test_metadata_elides_with_pause_and_camera_warning(window):
+    win, song = window
+    song.title = "A long song title " * 20
+    win.current_song = song
+    win.player_manager.claim(1)
+    win._start_game()
+    game = win.game_view
+    game.reveal_pause_button()
+    game.show_camera_warning()
+    labels = (game.song_title, game.song_artist, game.camera_warning, game.pause_button, game.time_label)
+    assert all(label.isVisible() and label.y() == game.song_title.y() for label in labels)
+    assert all(left.geometry().right() < right.x() for left, right in zip(labels, labels[1:]))
+    title = game.song_title
+    assert title.fontMetrics().elidedText(title.text(), Qt.ElideRight, title.width()).endswith("…")
+
+
+def test_meter_counts_only_selected_dancers_nonempty_frames_and_animates(window):
+    win, song = window
+    song.poses = [
+        FramePose(0, dancers=[DancerPose(1, JOINTS)]),
+        FramePose(1, dancers=[DancerPose(0, JOINTS), DancerPose(1, JOINTS)]),
+        FramePose(2, dancers=[DancerPose(1, {})]),
+        FramePose(3, dancers=[DancerPose(1, JOINTS)]),
+    ]
+    win.current_song = song
+    win.player_manager.claim(1).reference_dancer_id = 1
+    win._start_game()
+    game = win.game_view
+    game.timer.stop()
+    set_tracks(win.shared, [1])
+    meter = game.meters[1]
+    assert game._star_progress[1].times == (0, 1, 3)
+    game._tick_multi(0)
+    assert (meter.value, meter.stars) == (1 / 3, 2)
+    assert meter._shown < meter.value
+    QTest.qWait(420)
+    assert meter._shown == meter.value and meter._lit_stars() == meter.stars
+    game._tick_multi(2)
+    assert (meter.value, meter.stars) == (1 / 3, 2)
+    game._tick_multi(3)
+    assert meter.value == 1
+    assert meter.stars == stars_for_accuracy(game.multi_controllers[1].summary()["accuracy"])

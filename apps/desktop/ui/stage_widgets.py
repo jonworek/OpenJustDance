@@ -10,13 +10,10 @@ from PySide6.QtWidgets import (
 )
 
 from apps.desktop.ui.icons import pixmap
+from apps.desktop.ui.star_progress import stars_for_accuracy as stars_for_accuracy
 from apps.desktop.ui.theme import COLORS, RADIUS
 
 PLAYER_COLORS = ("#62efd0", "#8fc8ff", "#ff9eba", "#e2bdff")
-
-
-def stars_for_accuracy(accuracy: float) -> int:
-    return 1 + sum(accuracy >= threshold for threshold in (20, 40, 60, 80))
 
 
 def format_score(score: int, lang: str) -> str:

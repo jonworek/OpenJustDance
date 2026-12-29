@@ -1,21 +1,20 @@
-"""Camera overlays composited over the reference video."""
+"""Player cameras and scores below the reference video."""
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QGridLayout, QLabel, QWidget
+from PySide6.QtWidgets import QLabel, QWidget
 
 from apps.desktop.i18n import tr
 from apps.desktop.ui.icons import pixmap
 from apps.desktop.ui.stage_widgets import (
     PLAYER_COLORS,
     size_text,
-    stars_for_accuracy,
     text_size,
 )
 from apps.desktop.ui.theme import COLORS
 
 
-class CameraOverlay(QWidget):
+class CameraTile(QWidget):
     def __init__(self, color, parent, *, placeholder=False):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -33,14 +32,13 @@ class CameraOverlay(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        border = max(2, round(self.width() * 0.01))
+        border = max(2, round(self.height() * 0.018))
         bounds = QRectF(self.rect()).adjusted(border / 2, border / 2, -border / 2, -border / 2)
-        radius = max(8, self.width() * 0.047)
+        radius = max(8, self.height() * 0.12)
         shape = QPainterPath()
         shape.addRoundedRect(bounds, radius, radius)
         painter.save()
         painter.setClipPath(shape)
-        painter.setOpacity(0.8)
         if self._image.isNull():
             painter.fillPath(shape, QColor(COLORS["bg1"]))
             side = round(min(self.width(), self.height()) * 0.26)
@@ -60,44 +58,35 @@ class PlayerCard(QWidget):
         self.player_id = player_id
         self.setObjectName(f"playerCard{player_id}")
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.setFocusPolicy(Qt.NoFocus)
         self.color = PLAYER_COLORS[player_id - 1]
-        self.preview = CameraOverlay(self.color, self, placeholder=True)
+        self.preview = CameraTile(self.color, self, placeholder=True)
         self.preview.setObjectName("playerPreview")
-
-        self.badge = QWidget(self, objectName="scoreBadge")
-        self.name_label = QLabel(tr(lang, "stage.player", n=player_id))
-        self.rating_label = QLabel(tr(lang, "stage.step_into_view"))
-        self.score_label = QLabel("0")
-        self.stars_label = QLabel()
+        self.name_label = QLabel(tr(lang, "stage.player", n=player_id), self)
+        self.rating_label = QLabel(tr(lang, "stage.step_into_view"), self)
+        self.score_label = QLabel("0", self)
         self.last_rating = None
         self._frame_key = None
-        self._stats = QGridLayout(self.badge)
-        self._stats.addWidget(self.name_label, 0, 0)
-        self._stats.addWidget(self.score_label, 0, 1, Qt.AlignRight)
-        self._stats.addWidget(self.rating_label, 1, 0)
-        self._stats.addWidget(self.stars_label, 1, 1, Qt.AlignRight)
-        self._stats.setColumnStretch(0, 1)
-        self.set_stars(stars_for_accuracy(0))
 
-    def set_stars(self, count):
-        self.stars_label.setText("★" * count + "☆" * (5 - count))
-
-    def resize_text(self, height):
-        self.preview.setGeometry(self.rect())
+    def resize_contents(self, height, count):
+        compact = count > 2
+        camera_h = text_size(height, 0.134)
+        camera_w = text_size(camera_h, 1.12 if compact else 1.45)
+        gap = text_size(height, 0.016)
         px = text_size(height)
         size_text(self.name_label, px, bold=True, color=self.color)
-        size_text(self.rating_label, px, color=COLORS["text1"])
-        size_text(self.score_label, text_size(height, 0.034), bold=True, color="#ffffff")
-        size_text(self.stars_label, px, color="#ffd582")
-        inset = max(5, round(height * 0.009))
-        padding = max(5, round(height * 0.010))
-        self._stats.setContentsMargins(padding, 1, padding, 1)
-        self._stats.setHorizontalSpacing(padding)
-        self._stats.setVerticalSpacing(2)
-        badge_height = self._stats.sizeHint().height()
-        self.badge.setGeometry(inset, self.height() - badge_height - inset,
-                               self.width() - 2 * inset, badge_height)
-        self.badge.setStyleSheet(
-            f"QWidget#scoreBadge {{ background:#190f2a; border-radius:{inset}px; }}"
-        )
+        size_text(self.rating_label, px, color=COLORS["text2"])
+        size_text(self.score_label, text_size(height, 0.037 if compact else 0.048), bold=True)
+        labels = (self.name_label, self.score_label, self.rating_label)
+        text_w = max(
+            self.score_label.fontMetrics().horizontalAdvance("1,234,567"),
+            self.rating_label.fontMetrics().horizontalAdvance(tr("es", "stage.step_into_view")),
+            *(label.sizeHint().width() for label in labels),
+        ) + 4
+        x = max(0, (self.width() - camera_w - gap - text_w) // 2)
+        self.preview.setGeometry(x, (self.height() - camera_h) // 2, camera_w, camera_h)
+        x += camera_w + gap
+        heights = [label.sizeHint().height() for label in labels]
+        y = (self.height() - sum(heights)) // 2
+        for label, line_h in zip(labels, heights):
+            label.setGeometry(x, y, self.width() - x, line_h)
+            y += line_h

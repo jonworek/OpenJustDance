@@ -199,6 +199,10 @@ class Navigation(QObject):
 
     def eventFilter(self, obj, event):
         kind = event.type()
+        if kind == QEvent.MouseMove:
+            game = self.window.game_view
+            if game.isVisible() and isinstance(obj, QWidget) and obj.window() is self.window:
+                game.reveal_pause_button()
         if kind == QEvent.WindowDeactivate and obj is self.window:
             self._key_timer.stop()
             self._key_direction = None
