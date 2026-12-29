@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QStatusBar, QWi
 
 from apps.desktop.i18n import tr
 from apps.desktop.settings import Settings
-from apps.desktop.threads import CameraThread, TrackedPerson
+from apps.desktop.threads import CameraThread, SharedState, TrackedPerson
 from apps.desktop.ui import navigation
 from apps.desktop.ui.game_view import GameView
 from apps.desktop.ui.stage_widgets import format_score, stars_for_accuracy
@@ -421,6 +421,31 @@ def test_crops_are_capture_resolution_and_follow_track_through_crossing(window):
     win.game_view.quit_song()
     shared.publish_player_views(request, images)
     assert not shared.snapshot_player_views()
+
+
+@pytest.mark.parametrize("preview_size", [(265, 238), (265, 180)])
+@pytest.mark.parametrize(("box_top", "box_bottom", "crop_top", "crop_bottom"), [
+    (240, 480, 216, 504),
+    (60, 660, 0, 720),
+])
+def test_published_player_view_keeps_the_whole_dancer_and_margins(
+    preview_size, box_top, box_bottom, crop_top, crop_bottom,
+):
+    shared = SharedState()
+    shared.request_player_views((9,), preview_size)
+    camera = CameraThread(Settings(), shared)
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    # The red channel identifies the source row to within three pixels.
+    frame[:, :, 2] = (np.arange(720) // 3)[:, None]
+    box = (270, box_top // 2, 100, (box_bottom - box_top) // 2)
+
+    camera._publish_crops(frame, (640, 360), {9: box}, shared.player_view_request(), 1.0)
+
+    image = shared.snapshot_player_views()[9]
+    assert image.size().toTuple() == preview_size
+    mid_x = image.width() // 2
+    assert image.pixelColor(mid_x, 0).red() == crop_top // 3
+    assert image.pixelColor(mid_x, image.height() - 1).red() == (crop_bottom - 1) // 3
 
 
 def pad_state(**pressed):

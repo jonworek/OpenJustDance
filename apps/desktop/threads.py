@@ -343,27 +343,16 @@ class CameraThread(QThread):
         work_w, work_h = detection_size
         sx, sy = frame_w / work_w, frame_h / work_h
         target = self.shared.player_view_size(request)
+        aspect = target[0] / target[1] if target else PLAYER_VIEW_ASPECT
         images = {}
         for tid in track_ids:
             if tid not in self._crop_followers:
-                self._crop_followers[tid] = CropFollower(PLAYER_VIEW_ASPECT)
+                self._crop_followers[tid] = CropFollower(aspect)
             box = boxes.get(tid)
             if box is not None:
                 x, y, w, h = box
                 box = x * sx, y * sy, w * sx, h * sy
             x, y, w, h = self._crop_followers[tid].update(box, frame_w, frame_h, now)
-            if target:
-                # Fill the landscape frame from the tracked portrait crop. Favor
-                # its upper part so the badge leaves the player's face visible.
-                aspect = target[0] / target[1]
-                if w / h < aspect:
-                    shown_h = max(1, round(w / aspect))
-                    y += (h - shown_h) // 8
-                    h = shown_h
-                else:
-                    shown_w = max(1, round(h * aspect))
-                    x += (w - shown_w) // 2
-                    w = shown_w
             crop = captured[y:y + h, x:x + w]
             if target and (w > target[0] or h > target[1]):
                 crop = cv2.resize(crop, target, interpolation=cv2.INTER_AREA)
