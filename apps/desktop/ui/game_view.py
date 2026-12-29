@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtMultimedia import QMediaDevices, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -90,6 +91,7 @@ class GameView(QWidget):
         self.cards = {}
         self.meters = {}
         self._star_progress = {}
+        self._unseen_players = set()
         self._glow_at = float("-inf")
         self.glow = StageGlow(self)
         self.player_rows = {}
@@ -386,6 +388,7 @@ class GameView(QWidget):
         self.cards.clear()
         self.meters.clear()
         self._star_progress.clear()
+        self._unseen_players.clear()
         dancer_times = {}
         while self.multi_layout.count():
             row = self.multi_layout.takeAt(0).widget()
@@ -463,6 +466,12 @@ class GameView(QWidget):
         self.shared.request_player_views(())
         super().hideEvent(event)
 
+    def _hide_pause_panel(self):
+        focused = QApplication.focusWidget()
+        if focused is not None and self.pause_panel.isAncestorOf(focused):
+            focused.clearFocus()
+        self.pause_panel.hide()
+
     def toggle_pause(self):
         if self.player is None or self._finished:
             return
@@ -475,7 +484,7 @@ class GameView(QWidget):
             self._hide_pause_button()
             self.resume_button.setFocus()
         else:
-            self.pause_panel.hide()
+            self._hide_pause_panel()
             self.pause_title.setText(tr(self._lang, "stage.paused"))
             self._last_advance_wall = time.monotonic()
             self._audio_route.refresh(force=True)
@@ -508,7 +517,7 @@ class GameView(QWidget):
         self._audio_route.stop()
         self.shared.set_watch_preview(False)
         self._clear_watch_camera(time.monotonic())
-        self.pause_panel.hide()
+        self._hide_pause_panel()
         self._hide_pause_button()
         self.shared.request_player_views(())
         self.shared.set_reference_aspect(None)
@@ -622,7 +631,7 @@ class GameView(QWidget):
             message = (tr(self._lang, "game.video_error_msg", err=error_string)
                        if self._developer_mode else tr(self._lang, "stage.video_problem"))
             QMessageBox.warning(self, tr(self._lang, "game.video_error_title"), message)
-            self._finish()
+            self._finish(completed=False)
 
         QTimer.singleShot(0, self, show_error)
 
@@ -700,6 +709,7 @@ class GameView(QWidget):
             _, score_box, combo_box, acc_box, badge = self.player_rows[pid]
             tp = tracks.get(p.camera_track_id)
             if p.state == "LOST" or tp is None:
+                self._unseen_players.add(pid)
                 card.rating_label.setText(tr(self._lang, "stage.step_into_view"))
                 if self._developer_mode:
                     badge.set_rating("LOST")
@@ -744,7 +754,7 @@ class GameView(QWidget):
                     "player_id": pid, "dancer_id": dancer_id,
                 })
 
-    def _finish(self) -> None:
+    def _finish(self, *, completed=True) -> None:
         if self._finished:
             return
         self.stop()
@@ -752,6 +762,12 @@ class GameView(QWidget):
             self.watching_finished.emit()
             return
         summaries = {pid: ctrl.summary() for pid, ctrl in self.multi_controllers.items()}
+        if completed:
+            for pid in self.meters.keys() - self._unseen_players:
+                player_summary = summaries[pid]
+                if player_summary["frames"] and player_summary["score"] == 0:
+                    stars = self._star_progress[pid].finish_zero_score(player_summary["accuracy"])
+                    self.meters[pid].show_final_stars(stars)
         summary = dict(next(iter(summaries.values())), multi=summaries)
         self.game_finished.emit({
             "summary": summary, "recording": list(self.recording), "song": self.song,

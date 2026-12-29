@@ -21,3 +21,8 @@ class StarProgress:
         if score > 0:
             self.stars = stars_for_accuracy(self.value * 100)
         return self.value, self.stars
+
+    def finish_zero_score(self, accuracy):
+        """Use Results' thresholds at the handoff after a tracked zero-point song."""
+        self.stars = stars_for_accuracy(accuracy)
+        return self.stars

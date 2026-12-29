@@ -976,3 +976,58 @@ def test_meter_counts_only_selected_dancers_nonempty_frames_and_animates(window)
     game._tick_multi(3)
     assert meter.value == 1
     assert meter.stars == stars_for_accuracy(game.multi_controllers[1].summary()["accuracy"])
+
+
+@pytest.mark.parametrize("resume", ["backspace", "enter", "pad"])
+def test_resuming_clears_focus_from_hidden_pause_panel(window, resume):
+    win, song = window
+    win.current_song = song
+    win.player_manager.claim(1)
+    set_tracks(win.shared, [1])
+    win._start_game()
+    game = win.game_view
+    key(Qt.Key_Backspace)
+    focus_on(game.resume_button)
+    if resume == "pad":
+        win.navigation.dispatch("confirm")
+        QApplication.processEvents()
+    else:
+        key(Qt.Key_Backspace if resume == "backspace" else Qt.Key_Return)
+    assert not game.paused and game.timer.isActive()
+    assert not game.resume_button.isVisible()
+    assert game.pause_button.isHidden()
+    assert QApplication.focusWidget() is None
+    key(Qt.Key_Return)
+    key(Qt.Key_Left)
+    win.navigation.dispatch("confirm")
+    assert not game.paused and QApplication.focusWidget() is None
+
+
+@pytest.mark.parametrize(("error", "missing", "expected"), [
+    (1.0, False, 1), (0.75, False, 2), (1.0, True, 0),
+])
+def test_zero_point_meter_matches_results_only_after_full_play(window, monkeypatch, error, missing, expected):
+    win, song = window
+    win.current_song = song
+    win.player_manager.claim(1)
+    win._start_game()
+    game = win.game_view
+    game.timer.stop()
+    ctrl = game.multi_controllers[1]
+    monkeypatch.setattr(ctrl.comparator, "compare",
+                        lambda *_: {"error": error, "tracking": True})
+    if missing:
+        game._tick_multi(0)
+    set_tracks(win.shared, [1])
+    game._tick_multi(0)
+    meter = game.meters[1]
+    assert ctrl.summary()["score"] == 0
+    assert meter.stars == 0
+    value = meter.value
+    game.player.mediaStatusChanged.emit(QMediaPlayer.EndOfMedia)
+    assert win.stack.currentWidget() is win.result_view
+    assert meter.stars == meter._visible_stars == expected and meter.value == value
+    card = win.result_view.findChild(QWidget, "resultCard1")
+    stars = next(label.text() for label in card.findChildren(QLabel) if "★" in label.text())
+    if not missing:
+        assert stars.count("★") == expected

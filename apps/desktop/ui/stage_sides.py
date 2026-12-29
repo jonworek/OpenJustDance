@@ -103,6 +103,14 @@ class StarMeter(QWidget):
         self.value, self.stars = value, stars
         self._animation.start()
 
+    def show_final_stars(self, stars):
+        self._animation.stop()
+        self._shine.stop()
+        self._shine_strength = 0.0
+        self._shown = self.value
+        self.stars = self._visible_stars = stars
+        self.update()
+
     def _animate(self, fraction):
         travel = QEasingCurve(QEasingCurve.OutCubic).valueForProgress(min(1.0, fraction / 0.72))
         self._shown = self._origin + (self.value - self._origin) * travel
@@ -152,7 +160,7 @@ class StarMeter(QWidget):
         star_size = track.width() * 0.78
         font.setPixelSize(round(star_size * 0.91))
         painter.setFont(font)
-        lit = self._lit_stars()
+        lit = self._visible_stars
         for index, threshold in enumerate((0, *STAR_THRESHOLDS)):
             y = track.bottom() - max(star_size * 0.63, track.height() * threshold / 100)
             star = QRectF(track.center().x() - star_size / 2, y - star_size / 2, star_size, star_size)
