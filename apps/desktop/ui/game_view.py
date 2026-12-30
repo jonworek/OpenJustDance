@@ -62,7 +62,7 @@ class GameView(QWidget):
         self.player = None
         self._media_player = None
         self._video_sink = None
-        self._audio_route = AudioRoute(self, lambda: QMediaDevices.defaultAudioOutput())
+        self._audio_route = AudioRoute(self, QMediaDevices)
         self._last_frame_time = None
         self._video_timer = QTimer(self)
         self._video_timer.setTimerType(Qt.PreciseTimer)

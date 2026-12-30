@@ -28,15 +28,24 @@ class Device:
         return self.name
 
 
-class Output:
+class Output(QObject):
     def __init__(self, device, parent):
+        super().__init__(parent)
         self.device = device
-        self.parent = parent
-        self.volume = 0.37
+        self._volume = 1.0
         self.muted = False
+        self.connected = True
 
     def setDevice(self, device):
-        self.device = device
+        if self.device.id() != device.id():
+            self.device = device
+            self.connected = True
+
+    def volume(self):
+        return self._volume
+
+    def setVolume(self, volume):
+        self._volume = volume
 
     def isMuted(self):
         return self.muted
@@ -96,11 +105,23 @@ def stage(monkeypatch, tmp_path):
     monkeypatch.setattr(audio_route, "QAudioOutput", Output)
     (tmp_path / "song.mp4").touch()
     song = Song("Example", "Artist", 30, 30, path=tmp_path)
-    view = game_view.GameView(SharedState())
-    view.settings = Settings()
-    yield app, view, song
-    view.stop()
-    view.close()
+    views = []
+
+    def make_stage(read_default):
+        class Devices(QObject):
+            audioOutputsChanged = Signal()
+            defaultAudioOutput = staticmethod(read_default)
+
+        monkeypatch.setattr(game_view, "QMediaDevices", Devices)
+        view = game_view.GameView(SharedState())
+        view.settings = Settings()
+        views.append(view)
+        return app, view, song
+
+    yield make_stage
+    for view in views:
+        view.stop()
+        view.close()
 
 
 def until(app, condition, timeout=2):
@@ -111,24 +132,25 @@ def until(app, condition, timeout=2):
     assert condition()
 
 
-def test_sound_tracks_default_during_play_pause_and_resume(stage, monkeypatch):
-    app, view, song = stage
+def test_sound_tracks_default_during_play_pause_and_resume(stage):
     default = "Speakers"
     calls = []
+    main_thread = threading.get_ident()
 
-    class Devices:
-        @staticmethod
-        def defaultAudioOutput():
-            calls.append(threading.get_ident())
-            return Device(default)
+    def read_default():
+        calls.append(threading.get_ident())
+        return Device(default)
 
-    monkeypatch.setattr(game_view, "QMediaDevices", Devices)
+    app, view, song = stage(read_default)
+    assert view.player is None
+    assert calls == [main_thread]
+
     view.begin(song, None)
     player = view.player
     until(app, lambda: player.audioOutput() is not None)
     output = player.audioOutput()
+    output.setVolume(0.37)
     assert output.device.id() == "Speakers"
-    assert calls and all(thread != threading.get_ident() for thread in calls)
 
     player.position_ms = 5750
     default = "TV"
@@ -145,26 +167,21 @@ def test_sound_tracks_default_during_play_pause_and_resume(stage, monkeypatch):
     view.toggle_pause()
     until(app, lambda: output.device.id() == "Stream")
     assert player.position_ms == 5750 and not player.paused
-    assert player.sources == 1 and player.plays == 2 and output.volume == 0.37
+    assert player.sources == 1 and player.plays == 2 and output.volume() == 0.37
 
     view.stop()
     default = "Speakers"
     view.begin(song, None)
     until(app, lambda: output.device.id() == "Speakers")
     assert view.player is player and player.audioOutput() is output
-    assert player.sources == 2 and output.volume == 0.37
+    assert player.sources == 2 and output.volume() == 0.37
+    assert calls[1:] and all(thread != main_thread for thread in calls[1:])
 
 
-def test_sound_recovers_with_devices_added_and_removed(stage, monkeypatch):
-    app, view, song = stage
+@pytest.mark.parametrize("muted", [False, True])
+def test_sound_recovers_with_devices_added_and_removed(stage, muted):
     default = None
-
-    class Devices:
-        @staticmethod
-        def defaultAudioOutput():
-            return Device(default)
-
-    monkeypatch.setattr(game_view, "QMediaDevices", Devices)
+    app, view, song = stage(lambda: Device(default))
     view.begin(song, None)
     player = view.player
     until(app, lambda: not view._audio_route._pending)
@@ -172,33 +189,114 @@ def test_sound_recovers_with_devices_added_and_removed(stage, monkeypatch):
 
     default = "TV"
     until(app, lambda: player.audioOutput() is not None)
-    output = player.audioOutput()
-    assert output.device.id() == "TV" and not output.isMuted()
+    original = player.audioOutput()
+    assert original.device.id() == "TV"
+    original.setMuted(muted)
+    original.setVolume(0.37)
+    original.connected = False
 
     default = None
-    until(app, output.isMuted)
-    assert player.plays == 1 and not player.paused
-    # Reconnection can report the same device ID.
+    until(app, lambda: view._audio_route._muted_before_loss is not None)
+    assert original.isMuted() and player.plays == 1 and not player.paused
+
     default = "TV"
-    until(app, lambda: not output.isMuted())
-    assert player.plays == 1 and player.sources == 1 and output.volume == 0.37
+    until(app, lambda: player.audioOutput() is not original)
+    recovered = player.audioOutput()
+    assert recovered.device.id() == "TV" and recovered.connected
+    assert recovered.isMuted() == muted and recovered.volume() == 0.37
+    assert player.plays == 1 and player.sources == 1
 
 
-def test_slow_device_read_does_not_block_gui_events(stage, monkeypatch):
-    app, view, song = stage
+def test_outputs_changed_queries_on_a_worker_before_the_first_song(stage):
+    calls = []
+
+    def read_default():
+        calls.append(threading.get_ident())
+        return Device("TV")
+
+    app, view, _song = stage(read_default)
+    route = view._audio_route
+    route._devices.audioOutputsChanged.emit()
+    until(app, lambda: not route._pending)
+    assert view.player is None and not route._timer.isActive()
+    assert len(calls) == 2 and calls[0] == threading.get_ident() and calls[1] != calls[0]
+
+
+def test_outputs_changed_queries_without_waiting_for_the_poll_timer(stage):
+    default = "Speakers"
+    calls = []
+
+    def read_default():
+        calls.append(threading.get_ident())
+        return Device(default)
+
+    app, view, song = stage(read_default)
+    view.begin(song, None)
+    route = view._audio_route
+    route._timer.stop()
+    player = view.player
+    until(app, lambda: player.audioOutput() is not None)
+    view.toggle_pause()
+
+    default = "TV"
+    before = len(calls)
+    route._devices.audioOutputsChanged.emit()
+    assert route._pending and not route._timer.isActive()
+    until(app, lambda: player.audioOutput().device.id() == "TV")
+    assert len(calls) == before + 1 and calls[-1] != threading.get_ident()
+    assert player.paused
+
+
+@pytest.mark.parametrize("paused", [False, True])
+@pytest.mark.parametrize("muted", [False, True])
+def test_same_id_recovers_when_no_query_saw_the_loss(stage, paused, muted):
+    default = "TV"
+    reads = []
+
+    def read_default():
+        reads.append(default)
+        return Device(default)
+
+    app, view, song = stage(read_default)
+    view.begin(song, None)
+    route = view._audio_route
+    route._timer.stop()
+    player = view.player
+    until(app, lambda: player.audioOutput() is not None)
+    original = player.audioOutput()
+    original.setVolume(0.37)
+    original.setMuted(muted)
+    player.position_ms = 5750
+    if paused:
+        view.toggle_pause()
+
+    default = None
+    original.connected = False
+    default = "TV"
+    route._devices.audioOutputsChanged.emit()
+    until(app, lambda: player.audioOutput() is not original)
+    recovered = player.audioOutput()
+    assert all(device == "TV" for device in reads)
+    assert recovered.device.id() == "TV" and recovered.connected
+    assert recovered.isMuted() == muted and recovered.volume() == 0.37
+    assert player.position_ms == 5750 and player.paused == paused
+    assert player.sources == 1 and player.plays == 1
+
+
+def test_slow_device_read_does_not_block_gui_events(stage):
     release = threading.Event()
     started = threading.Event()
+    main_thread = threading.get_ident()
     device = Device("TV")
     ui_ticks = []
 
-    class Devices:
-        @staticmethod
-        def defaultAudioOutput():
+    def read_default():
+        if threading.get_ident() != main_thread:
             started.set()
             release.wait(timeout=2)
-            return device
+        return device
 
-    monkeypatch.setattr(game_view, "QMediaDevices", Devices)
+    app, view, song = stage(read_default)
     try:
         view.begin(song, None)
         QTimer.singleShot(0, lambda: ui_ticks.append(True))
