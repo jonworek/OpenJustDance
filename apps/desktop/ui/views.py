@@ -1831,6 +1831,8 @@ class MainWindow(QMainWindow):
 
     def _start_watching(self) -> None:
         self.join_view.stop()
+        if self.settings.developer_mode:
+            self.statusBar().showMessage(gpu_summary())
         self.stack.setCurrentWidget(self.game_view)
         self.game_view.begin(self.current_song, None)
         self._focus_default()
@@ -2051,7 +2053,7 @@ class MainWindow(QMainWindow):
         if saved is not None and self.camera_thread is not None:
             self._apply_saved_multi_config(self.camera_thread, saved)
 
-    def _on_frame(self, qimg, tracks) -> None:
+    def _on_frame(self, qimg, tracks, captured_at=None) -> None:
         current = self.stack.currentWidget()
         if current in (self.calibration_view, self.join_view):
             if tracks is None:
@@ -2059,14 +2061,15 @@ class MainWindow(QMainWindow):
             current.camera_label.set_tracks(tracks, self.player_manager.players)
             current.update_frame(qimg)
         elif current is self.game_view:
-            self.game_view.update_frame(qimg)
+            self.game_view.update_frame(qimg, captured_at)
         elif current is self.player_count_view:
             # no video needed, but a future preview could be shown here
             pass
 
     def _on_device_warning(self, message: str) -> None:
         code = normalize_lang(getattr(self.settings, "language", "en"))
-        if self.settings.developer_mode:
+        watching = self.stack.currentWidget() is self.game_view and self.game_view.watching
+        if self.settings.developer_mode and not watching:
             self.statusBar().showMessage(self._tr_device_msg(message, code), 6000)
 
     @staticmethod
@@ -2083,10 +2086,10 @@ class MainWindow(QMainWindow):
     def _on_camera_failed(self, message: str) -> None:
         code = normalize_lang(getattr(self.settings, "language", "en"))
         self.shared.update_multi({}, time.monotonic(), 0)
-        if self.settings.developer_mode:
+        current = self.stack.currentWidget()
+        if self.settings.developer_mode and not (current is self.game_view and self.game_view.watching):
             shown = self._tr_camera_msg(message, code)
             self.statusBar().showMessage(shown, 6000)
-        current = self.stack.currentWidget()
         if current is self.join_view:
             self.join_view.clear_camera()
             self.join_view.camera_warning.setText(tr(code, "stage.camera_problem"))
@@ -2095,7 +2098,7 @@ class MainWindow(QMainWindow):
             self.calibration_view.clear_camera()
             self.calibration_view.camera_warning.setText(tr(code, "stage.camera_retry"))
             self.calibration_view.camera_warning.show()
-        elif current is self.game_view and not self.game_view.watching:
+        elif current is self.game_view:
             self.game_view.show_camera_warning()
 
     @staticmethod

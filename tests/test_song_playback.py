@@ -85,7 +85,9 @@ def test_video_is_polled_and_sink_stays_attached_through_stop(exit_route, tmp_pa
         def duration(self):
             return 1000
 
-    class NoAudio:
+    class NoAudio(QObject):
+        audioOutputsChanged = Signal()
+
         @classmethod
         def defaultAudioOutput(cls):
             return cls()

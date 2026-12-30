@@ -5,12 +5,12 @@ How to play, import videos, and use the CLI. For the file spec see [SONG_FORMAT.
 ## Play a song
 
 1. Run `uv run openjustdance` and choose **Play**.
-2. Pick a song by its cover, title and artist. Search by title or artist, or import a local video.
+2. Pick a song by its cover, title and artist. Search by title or artist, or import a local video. Returning to the song list keeps the last selected song in view.
 3. Choose 1–4 players and continue to the lobby.
-4. Hold your arms out to join, or choose **Add player** while in view. When everyone has joined, choose **Start**. Choose **Just watch** at any time in the lobby to play the video without a camera or players.
+4. Hold your arms out to join, or choose **Add player** while in view. When everyone has joined, choose **Start**. Choose **Just watch** at any time in the lobby to start immediately without players. An available camera appears as a whole-room view centred below the video.
 5. Pick a dancer to follow. Players can share the same dancer. Songs with one dancer skip this step.
-6. Stand where the camera can see your whole body and hold still for the countdown.
-7. Follow the video. Your card shows your zoomed camera view, the last move rating, your score, and your stars. Step back into view if prompted.
+6. Stand where the camera can see your whole body and hold still for the countdown. The lobby and calibration show each tracked person's outline and skeleton in their own colour.
+7. Follow the video. Below the video, each player has a zoomed camera view with their name, score and last move rating beside it. The star meters beside the video fill as you score moves. Step back into view if prompted. The song uses the system’s current default sound output and follows changes during playback or pause.
 8. At the end, compare scores, stars, best combos and accuracy. Choose **See my moves** to see the recorded pose comparison. **Just watch** returns to the song list at the end.
 
 | Action | Keyboard | Controller |
@@ -21,7 +21,7 @@ How to play, import videos, and use the CLI. For the file spec see [SONG_FORMAT.
 | Pause or resume a song | Backspace | B or Start |
 | Toggle full screen | F11 | |
 
-Select **Quit song** from the pause panel to return to the song list. The highlighted outline shows which control Enter or A will activate. Backspace deletes text when the search field has focus.
+Move the mouse to show **Pause** for three seconds. Select **Quit song** from the pause panel to return to the song list. The highlighted outline shows which control Enter or A will activate. Backspace deletes text when the search field has focus. B and Backspace do nothing on the main menu.
 
 Enable **Start in full screen** in Settings to save your startup preference. Camera mirroring is on by default.
 

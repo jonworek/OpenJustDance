@@ -6,6 +6,7 @@ import threading
 import time
 import traceback
 
+import cv2
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
@@ -119,6 +120,7 @@ class SharedState:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._setup_preview = threading.Event()
+        self._watch_preview = threading.Event()
         self.pose = None  # Normalized pose of track 0 (compat)
         self.raw_pose = None  # Raw pose of track 0
         self.timestamp = 0.0
@@ -126,6 +128,7 @@ class SharedState:
         self.fps = 0.0
         self.tracks: dict[int, TrackedPerson] = {}  # multi
         self._view_request = (0, ())
+        self._player_view_size = None
         self._player_views: dict[int, QImage] = {}
         self._bboxes: dict[int, tuple[int, int, int, int]] = {}
         self.frame_size: tuple[int, int] | None = None  # (w, h) of the processed frame
@@ -140,16 +143,32 @@ class SharedState:
     def showing_setup_preview(self):
         return self._setup_preview.is_set()
 
-    def request_player_views(self, track_ids) -> None:
+    def set_watch_preview(self, enabled):
+        if enabled:
+            self._watch_preview.set()
+        else:
+            self._watch_preview.clear()
+
+    def showing_watch_preview(self):
+        return self._watch_preview.is_set()
+
+    def request_player_views(self, track_ids, size=None) -> None:
         with self._lock:
             ids = tuple(tid for tid in track_ids if tid is not None)
-            if ids != self._view_request[1]:
+            if ids != self._view_request[1] or size != self._player_view_size:
+                self._player_view_size = size
                 self._view_request = self._view_request[0] + 1, ids
                 self._player_views = {}
 
     def player_view_request(self):
         with self._lock:
             return self._view_request
+
+    def player_view_size(self, request):
+        with self._lock:
+            if request == self._view_request:
+                return self._player_view_size
+        return None
 
     def publish_player_views(self, request, images) -> None:
         with self._lock:
@@ -238,7 +257,7 @@ class SharedState:
 class CameraThread(QThread):
     """Capture loop: camera -> detection -> overlay -> QImage + multi poses."""
 
-    frame_ready = Signal(QImage, object)
+    frame_ready = Signal(QImage, object, float)
     stats_ready = Signal(float, float, str)  # fps, brillo, backend
     failed = Signal(str)
     device_warning = Signal(str)  # cuda->cpu fallback or other non-fatal warning
@@ -323,16 +342,23 @@ class CameraThread(QThread):
         frame_h, frame_w = captured.shape[:2]
         work_w, work_h = detection_size
         sx, sy = frame_w / work_w, frame_h / work_h
+        target = self.shared.player_view_size(request)
+        aspect = target[0] / target[1] if target else PLAYER_VIEW_ASPECT
         images = {}
         for tid in track_ids:
             if tid not in self._crop_followers:
-                self._crop_followers[tid] = CropFollower(PLAYER_VIEW_ASPECT)
+                self._crop_followers[tid] = CropFollower(aspect)
             box = boxes.get(tid)
             if box is not None:
                 x, y, w, h = box
                 box = x * sx, y * sy, w * sx, h * sy
             x, y, w, h = self._crop_followers[tid].update(box, frame_w, frame_h, now)
-            crop = np.ascontiguousarray(captured[y:y + h, x:x + w])
+            crop = captured[y:y + h, x:x + w]
+            if target and (w > target[0] or h > target[1]):
+                crop = cv2.resize(crop, target, interpolation=cv2.INTER_AREA)
+                w, h = target
+            else:
+                crop = np.ascontiguousarray(crop)
             # QImage copies the sliced pixels into independently owned storage.
             images[tid] = QImage(crop.data, w, h, w * 3, QImage.Format_BGR888).copy()
         self.shared.publish_player_views(request, images)
@@ -347,8 +373,6 @@ class CameraThread(QThread):
         return min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
 
     def run(self) -> None:
-        import cv2
-
         try:
             self._backend = create_backend(self.settings.backend)
         except Exception as exc:
@@ -411,6 +435,7 @@ class CameraThread(QThread):
             while not self._stop.is_set():
                 t0 = time.perf_counter()
                 frame = camera.read()
+                captured_at = time.monotonic()
                 if frame is None:
                     if self._stop.is_set():
                         break
@@ -430,7 +455,8 @@ class CameraThread(QThread):
 
                 view_request = self.shared.player_view_request()
                 setup_preview = self.shared.showing_setup_preview()
-                draw_debug = self.settings.developer_mode and not setup_preview
+                clean_preview = setup_preview or self.shared.showing_watch_preview()
+                draw_debug = self.settings.developer_mode and not clean_preview
                 captured = frame
                 crop_boxes = {}
                 h, w = frame.shape[:2]
@@ -631,7 +657,7 @@ class CameraThread(QThread):
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 qimg = QImage(rgb.data, work_w, work_h, work_w * 3, QImage.Format_RGB888).copy()
                 preview_tracks = self.shared.snapshot_multi()[0] if setup_preview else None
-                self.frame_ready.emit(qimg, preview_tracks)
+                self.frame_ready.emit(qimg, preview_tracks, captured_at)
                 if view_request[1]:
                     self._publish_crops(captured, (work_w, work_h), crop_boxes,
                                         view_request, time.monotonic())
