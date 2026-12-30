@@ -1,7 +1,7 @@
 """Follow changes to the system's default song output."""
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtMultimedia import QAudioOutput
+from PySide6.QtMultimedia import QAudioDevice, QAudioOutput
 
 
 class DefaultOutputQuery(QRunnable):
@@ -89,15 +89,10 @@ class AudioRoute(QObject):
         if self._output is None:
             self._output = QAudioOutput(device, player)
             player.setAudioOutput(self._output)
-        elif same_device:
-            # setDevice can be a no-op for the same ID even when its stream is dead.
-            previous = self._output
-            self._output = QAudioOutput(device, player)
-            self._output.setVolume(previous.volume())
-            self._output.setMuted(self._muted_before_loss if was_silent else previous.isMuted())
-            player.setAudioOutput(self._output)
-            previous.deleteLater()
         else:
+            if same_device:
+                # Reset the endpoint without replacing the player's attached output.
+                self._output.setDevice(QAudioDevice())
             self._output.setDevice(device)
             if was_silent:
                 self._output.setMuted(self._muted_before_loss)

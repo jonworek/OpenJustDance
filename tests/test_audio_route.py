@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
 class Device:
-    def __init__(self, name):
+    def __init__(self, name=None):
         self.name = name
 
     def isNull(self):
@@ -35,11 +35,14 @@ class Output(QObject):
         self._volume = 1.0
         self.muted = False
         self.connected = True
+        self.device_changes = []
+        parent.audio_output_constructions += 1
 
     def setDevice(self, device):
+        self.device_changes.append(device.id())
         if self.device.id() != device.id():
             self.device = device
-            self.connected = True
+            self.connected = not device.isNull()
 
     def volume(self):
         return self._volume
@@ -64,6 +67,8 @@ class Player(QObject):
     def __init__(self, parent):
         super().__init__(parent)
         self.output = None
+        self.audio_output_constructions = 0
+        self.audio_output_assignments = []
         self.sources = 0
         self.plays = 0
         self.position_ms = 0
@@ -73,6 +78,7 @@ class Player(QObject):
         self.sink = sink
 
     def setAudioOutput(self, output):
+        self.audio_output_assignments.append(output)
         self.output = output
 
     def audioOutput(self):
@@ -102,6 +108,7 @@ class Player(QObject):
 def stage(monkeypatch, tmp_path):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(game_view, "QMediaPlayer", Player)
+    monkeypatch.setattr(audio_route, "QAudioDevice", Device)
     monkeypatch.setattr(audio_route, "QAudioOutput", Output)
     (tmp_path / "song.mp4").touch()
     song = Song("Example", "Artist", 30, 30, path=tmp_path)
@@ -200,10 +207,12 @@ def test_sound_recovers_with_devices_added_and_removed(stage, muted):
     assert original.isMuted() and player.plays == 1 and not player.paused
 
     default = "TV"
-    until(app, lambda: player.audioOutput() is not original)
-    recovered = player.audioOutput()
-    assert recovered.device.id() == "TV" and recovered.connected
-    assert recovered.isMuted() == muted and recovered.volume() == 0.37
+    until(app, lambda: original.connected)
+    assert original.device_changes == [None, "TV"]
+    assert player.audioOutput() is original
+    assert player.audio_output_constructions == 1
+    assert player.audio_output_assignments == [original]
+    assert original.isMuted() == muted and original.volume() == 0.37
     assert player.plays == 1 and player.sources == 1
 
 
@@ -274,11 +283,13 @@ def test_same_id_recovers_when_no_query_saw_the_loss(stage, paused, muted):
     original.connected = False
     default = "TV"
     route._devices.audioOutputsChanged.emit()
-    until(app, lambda: player.audioOutput() is not original)
-    recovered = player.audioOutput()
+    until(app, lambda: not route._pending)
+    assert player.audio_output_constructions == 1
+    assert player.audio_output_assignments == [original]
+    assert player.audioOutput() is original
+    assert original.connected and original.device_changes == [None, "TV"]
     assert all(device == "TV" for device in reads)
-    assert recovered.device.id() == "TV" and recovered.connected
-    assert recovered.isMuted() == muted and recovered.volume() == 0.37
+    assert original.isMuted() == muted and original.volume() == 0.37
     assert player.position_ms == 5750 and player.paused == paused
     assert player.sources == 1 and player.plays == 1
 
